@@ -1,6 +1,5 @@
 import { Link, useNavigate } from 'react-router-dom';
 import {
-  CheckCircle2,
   ShieldCheck,
   GitCommitHorizontal,
   FileSearch,
@@ -11,6 +10,7 @@ import {
 import { BrandLogo } from '../../../components/BrandLogo';
 
 const EMPLOYER_AUTH_PATH = '/employer/signup';
+const EMPLOYER_HERO_IMAGE = '/employer-hero.jpg';
 
 const SPRINT_METRICS = [
   { label: 'Test & Event Logic', value: '96%' },
@@ -54,7 +54,7 @@ const TESTIMONIALS = [
   },
   {
     quote:
-      '"Seeing how a candidate structures a 4-day funnel diagnostic before the first call is infinitely more reliable than a resume bullet point."',
+      '"Seeing how a candidate structures a sprint diagnostic before the first call is infinitely more reliable than a resume bullet point."',
     author: 'Nadia Mansour',
     role: 'Head of Data · Paypoint Africa',
   },
@@ -78,7 +78,7 @@ export function EmployerLandingPage() {
             <a href="#integrity" className="hover:text-[#0F172A]">
               Anti-malpractice
             </a>
-            <Link to="/candidate/dashboard" className="hover:text-[#0F172A]">
+            <Link to="/" className="hover:text-[#0F172A]">
               For Candidate
             </Link>
           </nav>
@@ -109,9 +109,9 @@ export function EmployerLandingPage() {
               Hire emerging talent on shipped work, not guesswork.
             </h1>
             <p className="max-w-xl text-sm leading-relaxed text-slate-600">
-              Stop sifting through hundreds of unverified CVs. Attach a 30–60
-              minute practical simulation to your job opening and review
-              rubric-scored, integrity-checked candidate dossiers.
+              Stop sifting through hundreds of unverified CVs. Attach a 3–7 day
+              practical simulation to your job opening and review rubric-scored,
+              integrity-checked candidate dossiers.
             </p>
 
             <div className="flex flex-wrap items-center gap-3 pt-1">
@@ -123,13 +123,12 @@ export function EmployerLandingPage() {
                 <span>Post a role</span>
                 <ArrowRight className="h-3.5 w-3.5" />
               </button>
-              <button
-                type="button"
-                onClick={goToEmployerAuth}
+              <Link
+                to="/employer/pool"
                 className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-4 py-2.5 text-xs font-semibold text-[#0F172A] hover:bg-slate-50"
               >
                 <span>Explore vetted pool</span>
-              </button>
+              </Link>
             </div>
 
             <div className="grid grid-cols-3 gap-4 border-t border-slate-200/80 pt-5">
@@ -148,42 +147,14 @@ export function EmployerLandingPage() {
             </div>
           </div>
 
-          {/* Right Hero Visual Card */}
+          {/* Right Hero Image */}
           <div className="lg:col-span-6">
-            <div className="overflow-hidden rounded-2xl border border-slate-200/90 bg-white shadow-sm">
-              <div className="flex h-52 items-center justify-center bg-gradient-to-br from-[#DCECE9] via-[#EAF4F2] to-[#E6EEF9] p-6">
-                <div className="flex w-full max-w-sm items-center gap-4 rounded-xl border border-white/80 bg-white/90 p-4 shadow-xs backdrop-blur">
-                  <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-full bg-[#0B7B71] text-sm font-bold text-white">
-                    AB
-                  </div>
-                  <div className="min-w-0 flex-1">
-                    <p className="truncate text-xs font-bold text-[#0F172A]">
-                      Amina Bello · Backend Track
-                    </p>
-                    <p className="truncate text-[11px] text-slate-600">
-                      Shipped rate-limited API + unit test suite
-                    </p>
-                  </div>
-                  <span className="rounded-full bg-[#DCECE9] px-2.5 py-1 text-[10px] font-bold text-[#0B7B71]">
-                    94/100
-                  </span>
-                </div>
-              </div>
-
-              <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-100 px-5 py-3.5">
-                <div>
-                  <p className="text-xs font-bold text-[#0F172A]">
-                    Junior Backend Engineer · 14 vetted
-                  </p>
-                  <p className="text-[11px] text-slate-600">
-                    Top candidate: Amina Bello · Score 94/100
-                  </p>
-                </div>
-                <span className="inline-flex items-center gap-1 rounded-full bg-[#DCECE9] px-3 py-1 text-[11px] font-semibold text-[#0B7B71]">
-                  <CheckCircle2 className="h-3.5 w-3.5" />
-                  Verified
-                </span>
-              </div>
+            <div className="overflow-hidden rounded-2xl border border-slate-200/90 bg-white p-2.5 shadow-sm">
+              <img
+                src={EMPLOYER_HERO_IMAGE}
+                alt="Employer hiring team reviewing vetted sprint dossiers"
+                className="h-64 w-full rounded-xl object-cover object-center sm:h-80"
+              />
             </div>
           </div>
         </div>
@@ -262,7 +233,7 @@ export function EmployerLandingPage() {
                   <span className="font-semibold text-[#0F172A]">
                     Kwame Mensah
                   </span>{' '}
-                  · Accra, GH · 28 mins
+                  · Accra, GH · 3–7 day sprint
                 </p>
                 <button
                   type="button"
@@ -390,18 +361,12 @@ export function EmployerLandingPage() {
                 </Link>
               </li>
               <li>
-                <Link
-                  to={EMPLOYER_AUTH_PATH}
-                  className="hover:text-[#0F172A]"
-                >
+                <Link to="/employer/pool" className="hover:text-[#0F172A]">
                   Employer dashboard
                 </Link>
               </li>
               <li>
-                <Link
-                  to={EMPLOYER_AUTH_PATH}
-                  className="hover:text-[#0F172A]"
-                >
+                <Link to={EMPLOYER_AUTH_PATH} className="hover:text-[#0F172A]">
                   Post a job &amp; sprint
                 </Link>
               </li>
@@ -412,17 +377,17 @@ export function EmployerLandingPage() {
             <p className="font-bold text-[#0F172A]">Candidates</p>
             <ul className="space-y-1.5 text-[11px]">
               <li>
-                <Link to="/candidate/openings" className="hover:text-[#0F172A]">
+                <Link to="/signup" className="hover:text-[#0F172A]">
                   Micro-sprint catalog
                 </Link>
               </li>
               <li>
-                <Link to="/candidate/dashboard" className="hover:text-[#0F172A]">
+                <Link to="/login" className="hover:text-[#0F172A]">
                   Open roles
                 </Link>
               </li>
               <li>
-                <Link to="/candidate/profile" className="hover:text-[#0F172A]">
+                <Link to="/login" className="hover:text-[#0F172A]">
                   Verified profile
                 </Link>
               </li>
@@ -438,10 +403,7 @@ export function EmployerLandingPage() {
                 </Link>
               </li>
               <li>
-                <Link
-                  to={EMPLOYER_AUTH_PATH}
-                  className="hover:text-[#0F172A]"
-                >
+                <Link to={EMPLOYER_AUTH_PATH} className="hover:text-[#0F172A]">
                   Create account
                 </Link>
               </li>

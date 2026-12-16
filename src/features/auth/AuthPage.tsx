@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from 'react';
+import { useEffect, useState, type FormEvent } from 'react';
 import { Link, useNavigate, useLocation } from 'react-router-dom';
 import {
   Mail,
@@ -20,9 +20,13 @@ import {
   resendVerificationOtp,
   loginAccount,
   registerAccount,
+  forgotPassword,
+  resetAccountPassword,
   extractAccessToken,
+  extractRefreshToken,
   extractAuthUser,
   setAccessToken,
+  setRefreshToken,
 } from '../../services/authApi';
 import { AuthApiError } from '../../types/auth';
 
@@ -48,12 +52,11 @@ export function AuthPage() {
 
   const [screen, setScreen] = useState<AuthScreen>(getInitialScreen);
   const [fullName, setFullName] = useState('');
-  const [email, setEmail] = useState('amaraokafor@gmail.com');
-  const [track, setTrack] = useState<string>(
-    ALL_TRACKS[0]?.id || 'Backend Engineering',
-  );
+  const [email, setEmail] = useState('');
+  const [track, setTrack] = useState<string>('');
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
+  const [resetCode, setResetCode] = useState('');
   const [otpCode, setOtpCode] = useState('');
   const [rememberMe, setRememberMe] = useState(false);
   const [agreedToPledge, setAgreedToPledge] = useState(false);
@@ -72,6 +75,18 @@ export function AuthPage() {
         ? 'signin'
         : screen;
 
+  useEffect(() => {
+    const searchParams = new URLSearchParams(location.search);
+    const queryEmail = searchParams.get('email');
+    const queryCode = searchParams.get('code') || searchParams.get('token');
+    if (queryEmail && !email) {
+      setEmail(queryEmail);
+    }
+    if (queryCode && !resetCode) {
+      setResetCode(queryCode);
+    }
+  }, [location.search, email, resetCode]);
+
   function switchScreen(next: AuthScreen, path?: string) {
     setError('');
     setStatusNotice('');
@@ -86,18 +101,26 @@ export function AuthPage() {
     displayName: string,
     userEmail: string,
     accessToken?: string,
+    refreshToken?: string,
+    selectedTrack?: string,
   ) {
-    const cleanName = displayName.trim() || userEmail.split('@')[0] || 'Candidate';
+    const cleanEmail = userEmail.trim();
+    const cleanName =
+      displayName.trim() || (cleanEmail ? cleanEmail.split('@')[0] : 'Candidate');
 
     if (accessToken) {
       setAccessToken(accessToken);
+    }
+    if (refreshToken) {
+      setRefreshToken(refreshToken);
     }
 
     localStorage.setItem(
       'vettedsprint_auth',
       JSON.stringify({
-        email: userEmail.trim(),
+        email: cleanEmail,
         name: cleanName,
+        track: selectedTrack || track || '',
         role: 'candidate',
         rememberMe,
         authenticatedAt: new Date().toISOString(),
@@ -138,7 +161,9 @@ export function AuthPage() {
       return;
     }
 
-    setError('Unable to reach the server. Please check your connection and try again.');
+    setError(
+      'Unable to reach the server. Please check your connection and try again.',
+    );
   }
 
   async function handleSignIn(e: FormEvent) {
@@ -162,6 +187,7 @@ export function AuthPage() {
 
       const returnedUser = extractAuthUser(response);
       const token = extractAccessToken(response);
+      const refresh = extractRefreshToken(response);
       const displayName =
         returnedUser?.name ||
         returnedUser?.full_name ||
@@ -172,14 +198,9 @@ export function AuthPage() {
         displayName,
         returnedUser?.email || email.trim(),
         token,
+        refresh,
       );
     } catch (err) {
-      if (!(err instanceof AuthApiError)) {
-        const fallbackName =
-          fullName.trim() || email.trim().split('@')[0] || 'Candidate';
-        completeCandidateSession(fallbackName, email.trim());
-        return;
-      }
       handleAuthError(err, { allowUnverifiedPrompt: true });
     } finally {
       setIsSubmitting(false);
@@ -202,7 +223,7 @@ export function AuthPage() {
       return;
     }
     if (!track.trim()) {
-      setError('Please select a sprint track.');
+      setError('Please select a track.');
       return;
     }
     if (password.length < 12) {
@@ -256,25 +277,18 @@ export function AuthPage() {
         });
         const loggedInUser = extractAuthUser(loginRes);
         const token = extractAccessToken(loginRes);
+        const refresh = extractRefreshToken(loginRes);
         const displayName =
           loggedInUser?.name || loggedInUser?.full_name || fullName.trim();
-        completeCandidateSession(displayName, email.trim(), token);
+        completeCandidateSession(
+          displayName,
+          email.trim(),
+          token,
+          refresh,
+          savedTracks[0],
+        );
       }
     } catch (err) {
-      if (!(err instanceof AuthApiError)) {
-        const savedTracks = saveCandidateTracks([track]);
-        localStorage.setItem(
-          'vettedsprint_candidate_profile',
-          JSON.stringify({
-            full_name: fullName.trim(),
-            email: email.trim(),
-            track: savedTracks[0],
-            tracks: savedTracks,
-          }),
-        );
-        completeCandidateSession(fullName.trim(), email.trim());
-        return;
-      }
       handleAuthError(err);
     } finally {
       setIsSubmitting(false);
@@ -296,7 +310,9 @@ export function AuthPage() {
       return;
     }
     if (!password || password.length < 12) {
-      setError('Please enter your account password (at least 12 characters) to verify.');
+      setError(
+        'Please enter your account password (at least 12 characters) to verify.',
+      );
       return;
     }
 
@@ -315,6 +331,7 @@ export function AuthPage() {
 
       const loggedInUser = extractAuthUser(loginRes);
       const token = extractAccessToken(loginRes);
+      const refresh = extractRefreshToken(loginRes);
       const displayName =
         loggedInUser?.name ||
         loggedInUser?.full_name ||
@@ -322,14 +339,8 @@ export function AuthPage() {
         email.split('@')[0] ||
         'Candidate';
 
-      completeCandidateSession(displayName, email.trim(), token);
+      completeCandidateSession(displayName, email.trim(), token, refresh);
     } catch (err) {
-      if (!(err instanceof AuthApiError)) {
-        const displayName =
-          fullName.trim() || email.trim().split('@')[0] || 'Candidate';
-        completeCandidateSession(displayName, email.trim());
-        return;
-      }
       handleAuthError(err);
     } finally {
       setIsSubmitting(false);
@@ -352,29 +363,71 @@ export function AuthPage() {
       await resendVerificationOtp({ email: email.trim() });
       setResentNotice(true);
     } catch (err) {
-      if (!(err instanceof AuthApiError)) {
-        setResentNotice(true);
-        return;
-      }
       handleAuthError(err);
     } finally {
       setIsResendingOtp(false);
     }
   }
 
-  function handleSendResetLink(e: FormEvent) {
+  async function handleSendResetLink(e: FormEvent) {
     e.preventDefault();
+    if (isSubmitting) return;
+
     setError('');
+    setResentNotice(false);
+
     if (!email.trim()) {
       setError('Please enter the email address associated with your account.');
       return;
     }
-    setScreen('check-email');
+
+    setIsSubmitting(true);
+    try {
+      await forgotPassword({ email: email.trim() });
+      setScreen('check-email');
+    } catch (err) {
+      handleAuthError(err);
+    } finally {
+      setIsSubmitting(false);
+    }
   }
 
-  function handleUpdatePassword(e: FormEvent) {
-    e.preventDefault();
+  async function handleResendResetCode() {
+    if (isResendingOtp) return;
+
     setError('');
+    setResentNotice(false);
+
+    if (!email.trim()) {
+      setError('Please enter the email address associated with your account.');
+      return;
+    }
+
+    setIsResendingOtp(true);
+    try {
+      await forgotPassword({ email: email.trim() });
+      setResentNotice(true);
+    } catch (err) {
+      handleAuthError(err);
+    } finally {
+      setIsResendingOtp(false);
+    }
+  }
+
+  async function handleUpdatePassword(e: FormEvent) {
+    e.preventDefault();
+    if (isSubmitting) return;
+
+    setError('');
+
+    if (!email.trim()) {
+      setError('Please enter your email address.');
+      return;
+    }
+    if (!resetCode.trim()) {
+      setError('Please enter the password reset code sent to your email.');
+      return;
+    }
     if (password.length < 12) {
       setError('Password must be at least 12 characters.');
       return;
@@ -383,9 +436,25 @@ export function AuthPage() {
       setError('Passwords do not match. Please re-enter.');
       return;
     }
-    setPassword('');
-    setConfirmPassword('');
-    switchScreen('signin', '/login');
+
+    setIsSubmitting(true);
+    try {
+      await resetAccountPassword({
+        email: email.trim(),
+        code: resetCode.trim(),
+        new_password: password,
+      });
+
+      setPassword('');
+      setConfirmPassword('');
+      setResetCode('');
+      switchScreen('signin', '/login');
+      setStatusNotice('Password reset successful. Please log in again.');
+    } catch (err) {
+      handleAuthError(err);
+    } finally {
+      setIsSubmitting(false);
+    }
   }
 
   const isSignUpScreen = activeScreen === 'signup' || activeScreen === 'verify-email';
@@ -504,10 +573,19 @@ export function AuthPage() {
                     <p className="mt-1 text-xs text-slate-500">
                       Continue your active 3–7 day micro-sprint or view verified scores.
                     </p>
+                    {statusNotice && (
+                      <p className="mt-2 text-[11px] font-medium text-[#0B7B71]">
+                        {statusNotice}
+                      </p>
+                    )}
                   </div>
                 )}
 
-                <form onSubmit={handleSignIn} className="space-y-4">
+                <form
+                  onSubmit={handleSignIn}
+                  autoComplete="off"
+                  className="space-y-4"
+                >
                   <div>
                     <label
                       htmlFor="signin-email"
@@ -520,9 +598,10 @@ export function AuthPage() {
                       <input
                         id="signin-email"
                         type="email"
+                        autoComplete="off"
+                        placeholder="johndoe@gmail.com"
                         value={email}
                         onChange={(e) => setEmail(e.target.value)}
-                        placeholder="amaraokafor@gmail.com"
                         className={`w-full rounded-[6px] border bg-[#F1F3F5] py-2.5 pr-3.5 pl-9 text-xs text-[#0F172A] placeholder:text-slate-400 focus:bg-white focus:outline-none ${
                           error
                             ? 'border-red-300 focus:border-red-500'
@@ -544,9 +623,10 @@ export function AuthPage() {
                       <input
                         id="signin-password"
                         type={showPassword ? 'text' : 'password'}
+                        autoComplete="new-password"
+                        placeholder="At least 12 characters"
                         value={password}
                         onChange={(e) => setPassword(e.target.value)}
-                        placeholder="Enter your password"
                         className={`w-full rounded-[6px] border bg-[#F1F3F5] py-2.5 pr-10 pl-9 text-xs text-[#0F172A] placeholder:text-slate-400 focus:bg-white focus:outline-none ${
                           error
                             ? 'border-red-300 focus:border-red-500'
@@ -566,6 +646,9 @@ export function AuthPage() {
                         )}
                       </button>
                     </div>
+                    <p className="mt-1 text-[10px] text-slate-500">
+                      At least 12 characters.
+                    </p>
                   </div>
 
                   <div className="flex items-center justify-between pt-0.5">
@@ -596,45 +679,6 @@ export function AuthPage() {
                     {isSubmitting ? 'Signing in...' : 'Sign in to workspace'}
                   </button>
                 </form>
-
-                {/* Divider */}
-                <div className="my-4 flex items-center gap-3">
-                  <div className="h-px flex-1 bg-slate-200" />
-                  <span className="text-[11px] text-slate-500">or</span>
-                  <div className="h-px flex-1 bg-slate-200" />
-                </div>
-
-                {/* Continue with Google */}
-                <button
-                  type="button"
-                  onClick={() => {
-                    const candidateEmail = email.trim() || 'candidate@example.com';
-                    const candidateName =
-                      fullName.trim() || candidateEmail.split('@')[0] || 'Candidate';
-                    completeCandidateSession(candidateName, candidateEmail);
-                  }}
-                  className="flex w-full items-center justify-center gap-2 rounded-[6px] bg-[#DCE6FF] py-2.5 text-xs font-semibold text-[#1E3A8A] transition-colors hover:bg-[#CEDCFF]"
-                >
-                  <svg className="h-4 w-4" viewBox="0 0 24 24">
-                    <path
-                      fill="#4285F4"
-                      d="M23.745 12.27c0-.7-.06-1.4-.19-2.07H12v4.51h6.6c-.29 1.52-1.14 2.82-2.4 3.68v3.05h3.88c2.27-2.09 3.665-5.17 3.665-9.17Z"
-                    />
-                    <path
-                      fill="#34A853"
-                      d="M12 24c3.3 0 6.08-1.09 8.11-2.96l-3.88-3.05c-1.1.74-2.51 1.18-4.23 1.18-3.26 0-6.02-2.2-7-5.16H1.01v3.14C3.05 21.2 7.24 24 12 24Z"
-                    />
-                    <path
-                      fill="#FBBC05"
-                      d="M5 14.01c-.25-.74-.39-1.54-.39-2.36 0-.82.14-1.62.39-2.36V6.15H1.01C.37 7.43 0 8.87 0 10.39s.37 2.96 1.01 4.24l3.99-3.12Z"
-                    />
-                    <path
-                      fill="#EA4335"
-                      d="M12 4.75c1.8 0 3.41.62 4.68 1.84l3.51-3.51C18.07 1.19 15.3 0 12 0 7.24 0 3.05 2.8 1.01 6.85l3.99 3.14c.98-2.96 3.74-5.24 7-5.24Z"
-                    />
-                  </svg>
-                  Continue with Google
-                </button>
 
                 <div className="mt-5 space-y-1 text-center">
                   <p className="text-[11px] text-slate-600">
@@ -680,7 +724,11 @@ export function AuthPage() {
                   </div>
                 )}
 
-                <form onSubmit={handleSignUp} className="mt-4 space-y-3.5">
+                <form
+                  onSubmit={handleSignUp}
+                  autoComplete="off"
+                  className="mt-4 space-y-3.5"
+                >
                   <div>
                     <label
                       htmlFor="signup-name"
@@ -691,9 +739,10 @@ export function AuthPage() {
                     <input
                       id="signup-name"
                       type="text"
+                      autoComplete="off"
+                      placeholder="John Doe"
                       value={fullName}
                       onChange={(e) => setFullName(e.target.value)}
-                      placeholder="Amara Okafor"
                       className="mt-1 w-full rounded-[6px] border border-slate-200 bg-[#F1F3F5] px-3.5 py-2 text-xs text-[#0F172A] placeholder:text-slate-400 focus:border-[#0B7B71] focus:bg-white focus:outline-none"
                     />
                   </div>
@@ -710,9 +759,10 @@ export function AuthPage() {
                       <input
                         id="signup-email"
                         type="email"
+                        autoComplete="off"
+                        placeholder="johndoe@gmail.com"
                         value={email}
                         onChange={(e) => setEmail(e.target.value)}
-                        placeholder="amaraokafor@gmail.com"
                         className="w-full rounded-[6px] border border-slate-200 bg-[#F1F3F5] py-2 pr-3.5 pl-9 text-xs text-[#0F172A] placeholder:text-slate-400 focus:border-[#0B7B71] focus:bg-white focus:outline-none"
                       />
                     </div>
@@ -723,17 +773,26 @@ export function AuthPage() {
                       htmlFor="signup-track"
                       className="block text-xs font-semibold text-[#0F172A]"
                     >
-                      Primary sprint track
+                      Track
                     </label>
                     <div className="relative mt-1">
                       <select
                         id="signup-track"
                         value={track}
                         onChange={(e) => setTrack(e.target.value)}
-                        className="w-full appearance-none rounded-[6px] border border-slate-200 bg-[#F1F3F5] py-2 pr-9 pl-3.5 text-xs text-slate-700 focus:border-[#0B7B71] focus:bg-white focus:outline-none"
+                        className={`w-full appearance-none rounded-[6px] border border-slate-200 bg-[#F1F3F5] py-2 pr-9 pl-3.5 text-xs focus:border-[#0B7B71] focus:bg-white focus:outline-none ${
+                          track ? 'text-[#0F172A]' : 'text-slate-400'
+                        }`}
                       >
+                        <option value="" disabled>
+                          Select track
+                        </option>
                         {ALL_TRACKS.map((t) => (
-                          <option key={t.id} value={t.id}>
+                          <option
+                            key={t.id}
+                            value={t.id}
+                            className="text-[#0F172A]"
+                          >
                             {t.label}
                           </option>
                         ))}
@@ -757,9 +816,10 @@ export function AuthPage() {
                       <input
                         id="signup-password"
                         type={showPassword ? 'text' : 'password'}
+                        autoComplete="new-password"
+                        placeholder="At least 12 characters"
                         value={password}
                         onChange={(e) => setPassword(e.target.value)}
-                        placeholder="At least 12 characters"
                         className="w-full rounded-[6px] border border-slate-200 bg-[#F1F3F5] py-2 pr-10 pl-9 text-xs text-[#0F172A] placeholder:text-slate-400 focus:border-[#0B7B71] focus:bg-white focus:outline-none"
                       />
                       <button
@@ -775,6 +835,9 @@ export function AuthPage() {
                         )}
                       </button>
                     </div>
+                    <p className="mt-1 text-[10px] text-slate-500">
+                      Must be at least 12 characters.
+                    </p>
                   </div>
 
                   <label className="flex cursor-pointer items-center gap-2 pt-0.5 text-[10px] text-slate-600">
@@ -798,44 +861,6 @@ export function AuthPage() {
                     {isSubmitting ? 'Creating account...' : 'Create candidate account'}
                   </button>
                 </form>
-
-                {/* Divider */}
-                <div className="my-3.5 flex items-center gap-3">
-                  <div className="h-px flex-1 bg-slate-200" />
-                  <span className="text-[11px] text-slate-500">or</span>
-                  <div className="h-px flex-1 bg-slate-200" />
-                </div>
-
-                <button
-                  type="button"
-                  onClick={() => {
-                    const candidateEmail = email.trim() || 'candidate@example.com';
-                    const candidateName =
-                      fullName.trim() || candidateEmail.split('@')[0] || 'Candidate';
-                    completeCandidateSession(candidateName, candidateEmail);
-                  }}
-                  className="flex w-full items-center justify-center gap-2 rounded-lg bg-[#DCE6FF] py-2.5 text-xs font-semibold text-[#1E3A8A] hover:bg-[#CEDCFF]"
-                >
-                  <svg className="h-4 w-4" viewBox="0 0 24 24">
-                    <path
-                      fill="#4285F4"
-                      d="M23.745 12.27c0-.7-.06-1.4-.19-2.07H12v4.51h6.6c-.29 1.52-1.14 2.82-2.4 3.68v3.05h3.88c2.27-2.09 3.665-5.17 3.665-9.17Z"
-                    />
-                    <path
-                      fill="#34A853"
-                      d="M12 24c3.3 0 6.08-1.09 8.11-2.96l-3.88-3.05c-1.1.74-2.51 1.18-4.23 1.18-3.26 0-6.02-2.2-7-5.16H1.01v3.14C3.05 21.2 7.24 24 12 24Z"
-                    />
-                    <path
-                      fill="#FBBC05"
-                      d="M5 14.01c-.25-.74-.39-1.54-.39-2.36 0-.82.14-1.62.39-2.36V6.15H1.01C.37 7.43 0 8.87 0 10.39s.37 2.96 1.01 4.24l3.99-3.12Z"
-                    />
-                    <path
-                      fill="#EA4335"
-                      d="M12 4.75c1.8 0 3.41.62 4.68 1.84l3.51-3.51C18.07 1.19 15.3 0 12 0 7.24 0 3.05 2.8 1.01 6.85l3.99 3.14c.98-2.96 3.74-5.24 7-5.24Z"
-                    />
-                  </svg>
-                  Sign up with Google
-                </button>
 
                 <div className="mt-4 space-y-1 text-center">
                   <p className="text-[11px] text-slate-600">
@@ -873,7 +898,9 @@ export function AuthPage() {
                 </h1>
                 <p className="mt-1 text-xs text-slate-500">
                   {statusNotice ||
-                    `Enter the verification code sent to ${email} and your password to activate your account.`}
+                    (email
+                      ? `Enter the verification code sent to ${email} and your password to activate your account.`
+                      : 'Enter your email address, verification code, and password to activate your account.')}
                 </p>
 
                 {error && (
@@ -883,13 +910,17 @@ export function AuthPage() {
                   </div>
                 )}
 
-                {resentNotice && (
+                {resentNotice && email && (
                   <p className="mt-3 text-[11px] font-medium text-[#0B7B71]">
                     A verification code has been sent to {email}.
                   </p>
                 )}
 
-                <form onSubmit={handleVerifyEmail} className="mt-4 space-y-3.5">
+                <form
+                  onSubmit={handleVerifyEmail}
+                  autoComplete="off"
+                  className="mt-4 space-y-3.5"
+                >
                   <div>
                     <label
                       htmlFor="verify-email"
@@ -902,9 +933,10 @@ export function AuthPage() {
                       <input
                         id="verify-email"
                         type="email"
+                        autoComplete="off"
+                        placeholder="johndoe@gmail.com"
                         value={email}
                         onChange={(e) => setEmail(e.target.value)}
-                        placeholder="amaraokafor@gmail.com"
                         className="w-full rounded-[6px] border border-slate-200 bg-[#F1F3F5] py-2 pr-3.5 pl-9 text-xs text-[#0F172A] placeholder:text-slate-400 focus:border-[#0B7B71] focus:bg-white focus:outline-none"
                       />
                     </div>
@@ -921,9 +953,10 @@ export function AuthPage() {
                       id="verify-otp"
                       type="text"
                       inputMode="numeric"
+                      autoComplete="off"
+                      placeholder="Enter 6-digit code"
                       value={otpCode}
                       onChange={(e) => setOtpCode(e.target.value)}
-                      placeholder="Enter 6-digit code"
                       className="mt-1 w-full rounded-[6px] border border-slate-200 bg-[#F1F3F5] px-3.5 py-2 text-xs text-[#0F172A] placeholder:text-slate-400 focus:border-[#0B7B71] focus:bg-white focus:outline-none"
                     />
                   </div>
@@ -940,9 +973,10 @@ export function AuthPage() {
                       <input
                         id="verify-password"
                         type={showPassword ? 'text' : 'password'}
+                        autoComplete="new-password"
+                        placeholder="At least 12 characters"
                         value={password}
                         onChange={(e) => setPassword(e.target.value)}
-                        placeholder="Enter your password"
                         className="w-full rounded-[6px] border border-slate-200 bg-[#F1F3F5] py-2 pr-10 pl-9 text-xs text-[#0F172A] placeholder:text-slate-400 focus:border-[#0B7B71] focus:bg-white focus:outline-none"
                       />
                       <button
@@ -958,6 +992,9 @@ export function AuthPage() {
                         )}
                       </button>
                     </div>
+                    <p className="mt-1 text-[10px] text-slate-500">
+                      At least 12 characters.
+                    </p>
                   </div>
 
                   <button
@@ -996,7 +1033,7 @@ export function AuthPage() {
                 <h1 className="text-xl font-bold text-[#0F172A]">Reset your password</h1>
                 <p className="mt-1.5 text-xs leading-relaxed text-slate-500">
                   Enter the email address associated with your VettedSprint account and
-                  we&apos;ll send you a password reset link.
+                  we&apos;ll send you a password reset code.
                 </p>
 
                 {error && (
@@ -1005,7 +1042,11 @@ export function AuthPage() {
                   </div>
                 )}
 
-                <form onSubmit={handleSendResetLink} className="mt-5 space-y-4">
+                <form
+                  onSubmit={handleSendResetLink}
+                  autoComplete="off"
+                  className="mt-5 space-y-4"
+                >
                   <div>
                     <label
                       htmlFor="reset-email"
@@ -1018,9 +1059,10 @@ export function AuthPage() {
                       <input
                         id="reset-email"
                         type="email"
+                        autoComplete="off"
+                        placeholder="johndoe@gmail.com"
                         value={email}
                         onChange={(e) => setEmail(e.target.value)}
-                        placeholder="amaraokafor@gmail.com"
                         className="w-full rounded-[6px] border border-slate-200 bg-[#F1F3F5] py-2.5 pr-3.5 pl-9 text-xs text-[#0F172A] placeholder:text-slate-400 focus:border-[#0B7B71] focus:bg-white focus:outline-none"
                       />
                     </div>
@@ -1028,9 +1070,10 @@ export function AuthPage() {
 
                   <button
                     type="submit"
-                    className="w-full rounded-[6px] bg-[#0B7B71] py-2.5 text-xs font-semibold text-white transition-colors hover:bg-[#09645C]"
+                    disabled={isSubmitting}
+                    className="w-full rounded-[6px] bg-[#0B7B71] py-2.5 text-xs font-semibold text-white transition-colors hover:bg-[#09645C] disabled:opacity-60"
                   >
-                    Send reset link
+                    {isSubmitting ? 'Sending code...' : 'Send reset code'}
                   </button>
                 </form>
               </div>
@@ -1041,11 +1084,15 @@ export function AuthPage() {
               <div className="rounded-2xl border border-slate-200/80 bg-white px-8 py-12 text-center shadow-xs sm:p-10">
                 <h1 className="text-xl font-bold text-[#0F172A]">Check your email</h1>
                 <p className="mx-auto mt-2 max-w-xs text-xs leading-relaxed text-slate-500">
-                  Check your inbox we have sent a password reset link to{' '}
-                  <span className="font-medium text-slate-700">
-                    {email || 'amaraokafor@gmail.com'}
-                  </span>
+                  Check your inbox—if eligible, we sent a password reset code to{' '}
+                  <span className="font-medium text-slate-700">{email}</span>
                 </p>
+
+                {error && (
+                  <div className="mt-4 rounded-lg border border-red-300 bg-red-50 px-3.5 py-2 text-xs text-red-700">
+                    {error}
+                  </div>
+                )}
 
                 <div className="mt-6">
                   <button
@@ -1053,7 +1100,7 @@ export function AuthPage() {
                     onClick={() => switchScreen('reset', '/reset-password')}
                     className="rounded-[6px] bg-[#0B7B71] px-6 py-2.5 text-xs font-semibold text-white transition-colors hover:bg-[#09645C]"
                   >
-                    Open email link
+                    Enter reset code
                   </button>
                 </div>
 
@@ -1061,16 +1108,17 @@ export function AuthPage() {
                   Didn&apos;t get it?{' '}
                   <button
                     type="button"
-                    onClick={() => setResentNotice(true)}
-                    className="font-bold text-[#0F172A] hover:text-[#0B7B71]"
+                    disabled={isResendingOtp}
+                    onClick={handleResendResetCode}
+                    className="font-bold text-[#0F172A] hover:text-[#0B7B71] disabled:opacity-60"
                   >
-                    Resend link
+                    {isResendingOtp ? 'Resending...' : 'Resend code'}
                   </button>
                 </p>
 
                 {resentNotice && (
                   <p className="mt-2 text-[11px] font-medium text-[#0B7B71]">
-                    A fresh reset link has been sent to your inbox.
+                    If eligible, a fresh password reset code has been sent to your inbox.
                   </p>
                 )}
               </div>
@@ -1087,7 +1135,51 @@ export function AuthPage() {
                   </div>
                 )}
 
-                <form onSubmit={handleUpdatePassword} className="mt-5 space-y-4">
+                <form
+                  onSubmit={handleUpdatePassword}
+                  autoComplete="off"
+                  className="mt-5 space-y-4"
+                >
+                  <div>
+                    <label
+                      htmlFor="reset-confirm-email"
+                      className="block text-xs font-semibold text-[#0F172A]"
+                    >
+                      Email address
+                    </label>
+                    <div className="relative mt-1.5">
+                      <Mail className="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-slate-400" />
+                      <input
+                        id="reset-confirm-email"
+                        type="email"
+                        autoComplete="off"
+                        placeholder="johndoe@gmail.com"
+                        value={email}
+                        onChange={(e) => setEmail(e.target.value)}
+                        className="w-full rounded-[6px] border border-slate-200 bg-[#F1F3F5] py-2.5 pr-3.5 pl-9 text-xs text-[#0F172A] placeholder:text-slate-400 focus:border-[#0B7B71] focus:bg-white focus:outline-none"
+                      />
+                    </div>
+                  </div>
+
+                  <div>
+                    <label
+                      htmlFor="reset-code-input"
+                      className="block text-xs font-semibold text-[#0F172A]"
+                    >
+                      Reset code
+                    </label>
+                    <input
+                      id="reset-code-input"
+                      type="text"
+                      inputMode="numeric"
+                      autoComplete="off"
+                      placeholder="Enter reset code"
+                      value={resetCode}
+                      onChange={(e) => setResetCode(e.target.value)}
+                      className="mt-1.5 w-full rounded-[6px] border border-slate-200 bg-[#F1F3F5] px-3.5 py-2.5 text-xs text-[#0F172A] placeholder:text-slate-400 focus:border-[#0B7B71] focus:bg-white focus:outline-none"
+                    />
+                  </div>
+
                   <div>
                     <label
                       htmlFor="new-password"
@@ -1100,9 +1192,10 @@ export function AuthPage() {
                       <input
                         id="new-password"
                         type={showPassword ? 'text' : 'password'}
+                        autoComplete="new-password"
+                        placeholder="At least 12 characters"
                         value={password}
                         onChange={(e) => setPassword(e.target.value)}
-                        placeholder="Enter new password"
                         className="w-full rounded-[6px] border border-slate-200 bg-[#F1F3F5] py-2.5 pr-10 pl-9 text-xs text-[#0F172A] placeholder:text-slate-400 focus:border-[#0B7B71] focus:bg-white focus:outline-none"
                       />
                       <button
@@ -1118,6 +1211,9 @@ export function AuthPage() {
                         )}
                       </button>
                     </div>
+                    <p className="mt-1 text-[10px] text-slate-500">
+                      Must be at least 12 characters.
+                    </p>
                   </div>
 
                   <div>
@@ -1132,9 +1228,10 @@ export function AuthPage() {
                       <input
                         id="confirm-password"
                         type={showConfirmPassword ? 'text' : 'password'}
+                        autoComplete="new-password"
+                        placeholder="At least 12 characters"
                         value={confirmPassword}
                         onChange={(e) => setConfirmPassword(e.target.value)}
-                        placeholder="Re-enter new password"
                         className="w-full rounded-[6px] border border-slate-200 bg-[#F1F3F5] py-2.5 pr-10 pl-9 text-xs text-[#0F172A] placeholder:text-slate-400 focus:border-[#0B7B71] focus:bg-white focus:outline-none"
                       />
                       <button
@@ -1152,13 +1249,17 @@ export function AuthPage() {
                         )}
                       </button>
                     </div>
+                    <p className="mt-1 text-[10px] text-slate-500">
+                      Must match your new password (at least 12 characters).
+                    </p>
                   </div>
 
                   <button
                     type="submit"
-                    className="w-full rounded-[6px] bg-[#0B7B71] py-2.5 text-xs font-semibold text-white transition-colors hover:bg-[#09645C]"
+                    disabled={isSubmitting}
+                    className="w-full rounded-[6px] bg-[#0B7B71] py-2.5 text-xs font-semibold text-white transition-colors hover:bg-[#09645C] disabled:opacity-60"
                   >
-                    Update password
+                    {isSubmitting ? 'Updating password...' : 'Update password'}
                   </button>
                 </form>
               </div>

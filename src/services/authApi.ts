@@ -16,6 +16,8 @@ export interface AuthResponseBody {
   token?: string;
   access_token?: string;
   accessToken?: string;
+  refresh_token?: string;
+  refreshToken?: string;
   user?: AuthUser;
   verification_email_sent?: boolean;
   verificationEmailSent?: boolean;
@@ -49,8 +51,28 @@ export interface ResendVerificationOtpPayload {
   email: string;
 }
 
+export interface ForgotPasswordPayload {
+  email: string;
+}
+
+export interface ResetPasswordPayload {
+  email: string;
+  code: string;
+  new_password: string;
+}
+
+export interface ChangePasswordPayload {
+  current_password: string;
+  new_password: string;
+}
+
+export interface RefreshSessionPayload {
+  refresh_token: string;
+}
+
 const ACCOUNTS_BASE = '/api/v1/accounts';
 const ACCESS_TOKEN_STORAGE_KEY = 'vettedsprint_access_token';
+const REFRESH_TOKEN_STORAGE_KEY = 'vettedsprint_refresh_token';
 
 export function getAccessToken(): string | undefined {
   try {
@@ -76,6 +98,30 @@ export function clearAccessToken(): void {
   }
 }
 
+export function getRefreshToken(): string | undefined {
+  try {
+    return localStorage.getItem(REFRESH_TOKEN_STORAGE_KEY) || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export function setRefreshToken(token: string): void {
+  try {
+    localStorage.setItem(REFRESH_TOKEN_STORAGE_KEY, token);
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function clearRefreshToken(): void {
+  try {
+    localStorage.removeItem(REFRESH_TOKEN_STORAGE_KEY);
+  } catch {
+    // ignore storage errors
+  }
+}
+
 export function extractAccessToken(
   response: AuthResponse | null | undefined,
 ): string | undefined {
@@ -87,6 +133,18 @@ export function extractAccessToken(
     response.data?.access_token ||
     response.data?.accessToken ||
     response.data?.token
+  );
+}
+
+export function extractRefreshToken(
+  response: AuthResponse | null | undefined,
+): string | undefined {
+  if (!response) return undefined;
+  return (
+    response.refresh_token ||
+    response.refreshToken ||
+    response.data?.refresh_token ||
+    response.data?.refreshToken
   );
 }
 
@@ -139,6 +197,66 @@ export function resendVerificationOtp(payload: ResendVerificationOtpPayload) {
     body: JSON.stringify({
       email: payload.email.trim().toLowerCase(),
     }),
+  });
+}
+
+export function forgotPassword(payload: ForgotPasswordPayload) {
+  return apiRequest<AuthResponse>(`${ACCOUNTS_BASE}/forgot-password`, {
+    method: 'POST',
+    body: JSON.stringify({
+      email: payload.email.trim().toLowerCase(),
+    }),
+  });
+}
+
+export function resetAccountPassword(payload: ResetPasswordPayload) {
+  return apiRequest<AuthResponse>(`${ACCOUNTS_BASE}/reset-password`, {
+    method: 'POST',
+    body: JSON.stringify({
+      email: payload.email.trim().toLowerCase(),
+      code: payload.code.trim(),
+      new_password: payload.new_password,
+    }),
+  });
+}
+
+export function changeAccountPassword(
+  payload: ChangePasswordPayload,
+  accessToken?: string,
+) {
+  const token = accessToken || getAccessToken();
+  return apiRequest<AuthResponse>(`${ACCOUNTS_BASE}/change-password`, {
+    method: 'POST',
+    headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+    body: JSON.stringify({
+      current_password: payload.current_password,
+      new_password: payload.new_password,
+    }),
+  });
+}
+
+export function refreshSession(payload: RefreshSessionPayload) {
+  return apiRequest<AuthResponse>(`${ACCOUNTS_BASE}/refresh`, {
+    method: 'POST',
+    body: JSON.stringify({
+      refresh_token: payload.refresh_token,
+    }),
+  });
+}
+
+export function logoutSession(accessToken?: string) {
+  const token = accessToken || getAccessToken();
+  return apiRequest<AuthResponse>(`${ACCOUNTS_BASE}/logout`, {
+    method: 'POST',
+    headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+  });
+}
+
+export function logoutAllSessions(accessToken?: string) {
+  const token = accessToken || getAccessToken();
+  return apiRequest<AuthResponse>(`${ACCOUNTS_BASE}/logout-all`, {
+    method: 'POST',
+    headers: token ? { Authorization: `Bearer ${token}` } : undefined,
   });
 }
 

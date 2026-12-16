@@ -21,6 +21,7 @@ import {
 } from 'lucide-react';
 import { BrandLogo } from '../../../components/BrandLogo';
 import { useJobsList } from '../../../hooks/useJobsList';
+import { setEmployerSprintDuration } from '../../../utils/sprintTimer';
 
 type EmployerSection =
   | 'vetted-talent'
@@ -59,6 +60,7 @@ interface VettedCandidateRow {
   submittedDate: string;
   submissionMethod: string;
   explanation: string;
+  reportId?: string;
   criteria: { label: string; weight: string; score: number; note: string }[];
   commits: string;
   plagiarism: string;
@@ -96,6 +98,20 @@ interface ShortlistedRow {
   primaryTone: 'blue' | 'mint';
 }
 
+interface StoredSubmissionRecord {
+  submissionId: string;
+  sprintId: string;
+  reportId: string;
+  roleTitle: string;
+  trackLabel: string;
+  submittedAt: string;
+  elapsedSeconds: number;
+  completedDeliverables: number;
+  totalDeliverables: number;
+  notes?: string;
+  approachExplanation?: string;
+}
+
 const NAV_ITEMS: {
   id: EmployerSection;
   label: string;
@@ -106,11 +122,14 @@ const NAV_ITEMS: {
   { id: 'post-job', label: 'Post job & sprint', icon: PlusCircle },
   { id: 'candidate-dossier', label: 'Candidate dossier', icon: FileSearch },
   { id: 'shortlisted', label: 'Shortlisted candidates', icon: UserCheck },
-  { id: 'company-profile', label: 'company profile', icon: Building2 },
+  { id: 'company-profile', label: 'Company profile', icon: Building2 },
 ];
 
 function resolveInitialSection(pathname: string): EmployerSection {
-  if (pathname.includes('/employer/jobs') || pathname.includes('/posted-jobs')) {
+  if (
+    pathname.includes('/employer/jobs') ||
+    pathname.includes('/posted-jobs')
+  ) {
     return 'posted-jobs';
   }
   if (pathname.includes('/employer/post')) {
@@ -139,9 +158,276 @@ function isMissingRouteError(message: string | null): boolean {
   );
 }
 
+export interface ActiveEmployerSession {
+  id: string;
+  contactName: string;
+  email: string;
+  companyName: string;
+}
+
+const EMPLOYER_PROFILES_BY_ID_KEY = 'vettedsprint_employer_profiles_by_id';
+const ACTIVE_EMPLOYER_ID_KEY = 'vettedsprint_active_employer_id';
+const EMPLOYER_AUTH_KEY = 'vettedsprint_employer_auth';
+const EMPLOYER_POSTED_LISTS_BY_ID_KEY =
+  'vettedsprint_employer_posted_lists_by_id';
+const EMPLOYER_JOBS_BY_ID_KEY = 'vettedsprint_employer_jobs_by_id';
+const SUBMISSIONS_STORAGE_KEY = 'vettedsprint_submissions_by_id';
+
+export function readActiveEmployerSession(): ActiveEmployerSession | null {
+  if (typeof window === 'undefined') return null;
+
+  try {
+    const authRaw = localStorage.getItem(EMPLOYER_AUTH_KEY);
+    const parsedAuth = authRaw
+      ? (JSON.parse(authRaw) as {
+          id?: string;
+          workEmail?: string;
+          email?: string;
+          companyName?: string;
+          contactName?: string;
+          fullName?: string;
+        })
+      : null;
+
+    const activeId = (
+      localStorage.getItem(ACTIVE_EMPLOYER_ID_KEY) ||
+      parsedAuth?.id ||
+      parsedAuth?.workEmail ||
+      parsedAuth?.email ||
+      ''
+    )
+      .trim()
+      .toLowerCase();
+
+    const profilesRaw = localStorage.getItem(EMPLOYER_PROFILES_BY_ID_KEY);
+    const profilesMap = profilesRaw
+      ? (JSON.parse(profilesRaw) as Record<
+          string,
+          {
+            id?: string;
+            fullName?: string;
+            contactName?: string;
+            email?: string;
+            companyName?: string;
+          }
+        >)
+      : null;
+
+    const matchedProfile =
+      activeId && profilesMap ? profilesMap[activeId] : null;
+
+    const email = (
+      matchedProfile?.email ||
+      parsedAuth?.workEmail ||
+      parsedAuth?.email ||
+      ''
+    ).trim();
+
+    const contactName = (
+      matchedProfile?.fullName ||
+      matchedProfile?.contactName ||
+      parsedAuth?.contactName ||
+      parsedAuth?.fullName ||
+      ''
+    ).trim();
+
+    const companyName = (
+      matchedProfile?.companyName ||
+      parsedAuth?.companyName ||
+      ''
+    ).trim();
+
+    if (!email && !contactName && !companyName) {
+      return null;
+    }
+
+    return {
+      id: activeId || email.toLowerCase(),
+      contactName: contactName || 'Hiring Lead',
+      email,
+      companyName: companyName || 'Employer Workspace',
+    };
+  } catch {
+    return null;
+  }
+}
+
+function resolveEmployerScopeId(): string {
+  const session = readActiveEmployerSession();
+  if (session?.id) return session.id.trim().toLowerCase();
+  if (session?.email) return session.email.trim().toLowerCase();
+  return 'default-employer';
+}
+
+function readEmployerPostedJobs(employerId: string): PostedJobRow[] {
+  if (typeof window === 'undefined' || !employerId) return [];
+  try {
+    const raw = localStorage.getItem(EMPLOYER_POSTED_LISTS_BY_ID_KEY);
+    if (!raw) return [];
+    const map = JSON.parse(raw) as Record<string, PostedJobRow[]>;
+    const list = map[employerId];
+    return Array.isArray(list) ? list : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeEmployerPostedJobs(
+  employerId: string,
+  jobs: PostedJobRow[],
+): void {
+  if (typeof window === 'undefined' || !employerId) return;
+  try {
+    const raw = localStorage.getItem(EMPLOYER_POSTED_LISTS_BY_ID_KEY);
+    const map = raw
+      ? (JSON.parse(raw) as Record<string, PostedJobRow[]>)
+      : {};
+    map[employerId] = jobs;
+    localStorage.setItem(EMPLOYER_POSTED_LISTS_BY_ID_KEY, JSON.stringify(map));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function writePublishedEmployerJobBrief(
+  jobId: string,
+  brief: {
+    id: string;
+    sprintId: string;
+    title: string;
+    company: string;
+    location: string;
+    workType: string;
+    compensation: string;
+    sprintName: string;
+    description: string;
+    instructions: string[];
+    requirements: string[];
+    starterResources: { file: string; tag: string; content?: string }[];
+    rubric: { title: string; weight: string; description: string }[];
+  },
+): void {
+  if (typeof window === 'undefined' || !jobId) return;
+  try {
+    const raw = localStorage.getItem(EMPLOYER_JOBS_BY_ID_KEY);
+    const map = raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
+    map[jobId] = brief;
+    localStorage.setItem(EMPLOYER_JOBS_BY_ID_KEY, JSON.stringify(map));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function persistEmployerProfileRecord(
+  employerId: string,
+  payload: { contactName: string; email: string; companyName: string },
+): void {
+  if (typeof window === 'undefined' || !employerId) return;
+  try {
+    const raw = localStorage.getItem(EMPLOYER_PROFILES_BY_ID_KEY);
+    const map = raw
+      ? (JSON.parse(raw) as Record<
+          string,
+          {
+            id?: string;
+            fullName?: string;
+            contactName?: string;
+            email?: string;
+            companyName?: string;
+          }
+        >)
+      : {};
+    map[employerId] = {
+      ...(map[employerId] ?? {}),
+      id: employerId,
+      fullName: payload.contactName,
+      contactName: payload.contactName,
+      email: payload.email,
+      companyName: payload.companyName,
+    };
+    localStorage.setItem(EMPLOYER_PROFILES_BY_ID_KEY, JSON.stringify(map));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function readSubmittedCandidatesFromStorage(): VettedCandidateRow[] {
+  if (typeof window === 'undefined') return [];
+  try {
+    const raw =
+      sessionStorage.getItem(SUBMISSIONS_STORAGE_KEY) ||
+      localStorage.getItem(SUBMISSIONS_STORAGE_KEY);
+    if (!raw) return [];
+
+    const map = JSON.parse(raw) as Record<string, StoredSubmissionRecord>;
+    return Object.values(map)
+      .sort((a, b) => b.submittedAt.localeCompare(a.submittedAt))
+      .map((sub, idx) => {
+        const mins = Math.max(1, Math.round((sub.elapsedSeconds || 0) / 60));
+        const pct =
+          sub.totalDeliverables > 0
+            ? Math.round(
+                (sub.completedDeliverables / sub.totalDeliverables) * 100,
+              )
+            : 80;
+
+        const lowerTrack = (sub.trackLabel || '').toLowerCase();
+        const track: Exclude<TrackFilter, 'All tracks'> =
+          lowerTrack.includes('data')
+            ? 'Data Analysis'
+            : lowerTrack.includes('product') || lowerTrack.includes('ux')
+              ? 'Product'
+              : 'Backend';
+
+        return {
+          id: sub.submissionId || `sub-${idx + 1}`,
+          code: `CAND-${String(idx + 1).padStart(3, '0')}`,
+          locationTrack: `Lagos · ${sub.trackLabel || 'Assessment'}`,
+          track,
+          sprintName: `${sub.roleTitle} (${sub.trackLabel})`,
+          duration: `${mins} min`,
+          score: `${pct}/100`,
+          scoreTone: pct >= 85 ? 'teal' : 'blue',
+          integrity: 'Verified',
+          roleTitle: sub.roleTitle,
+          submittedDate: new Date(sub.submittedAt).toLocaleDateString(),
+          submissionMethod: 'Workspace Submission',
+          reportId: sub.reportId,
+          explanation:
+            sub.approachExplanation ||
+            sub.notes ||
+            'Submitted workspace deliverables without an approach explanation.',
+          criteria: [
+            {
+              label: 'Deliverables Completed',
+              weight: '100%',
+              score: pct,
+              note: `${sub.completedDeliverables} of ${sub.totalDeliverables} deliverables completed`,
+            },
+          ],
+          commits: `${sub.completedDeliverables}/${sub.totalDeliverables} deliverables`,
+          plagiarism: 'Clean',
+          declaration: 'Submitted via VettedSprint Workspace',
+        };
+      });
+  } catch {
+    return [];
+  }
+}
+
 export function EmployerDashboard() {
   const navigate = useNavigate();
   const location = useLocation();
+
+  const initialEmployerSession = useMemo(() => readActiveEmployerSession(), []);
+
+  const [activeEmployerId, setActiveEmployerId] = useState<string>(() =>
+    resolveEmployerScopeId(),
+  );
+
+  const [postedJobs, setPostedJobs] = useState<PostedJobRow[]>(() =>
+    readEmployerPostedJobs(resolveEmployerScopeId()),
+  );
 
   const {
     jobs: backendJobs,
@@ -154,12 +440,10 @@ export function EmployerDashboard() {
     resolveInitialSection(location.pathname),
   );
 
-  // Empty state by default when employers have not posted any job or done any activities
-  const [postedJobs, setPostedJobs] = useState<PostedJobRow[]>([]);
-  const [vettedCandidates] = useState<VettedCandidateRow[]>([]);
-  const [shortlistedRows, setShortlistedRows] = useState<ShortlistedRow[]>(
-    [],
-  );
+  const [vettedCandidates, setVettedCandidates] = useState<
+    VettedCandidateRow[]
+  >(() => readSubmittedCandidatesFromStorage());
+  const [shortlistedRows, setShortlistedRows] = useState<ShortlistedRow[]>([]);
   const [selectedJobForApplicants, setSelectedJobForApplicants] =
     useState<PostedJobRow | null>(null);
 
@@ -182,7 +466,9 @@ export function EmployerDashboard() {
 
   // Post job & sprint form state (fully editable)
   const [jobTitle, setJobTitle] = useState('Junior Backend Engineer (Node.js)');
-  const [companyName, setCompanyName] = useState('KoraPay (EMEA)');
+  const [companyName, setCompanyName] = useState(
+    initialEmployerSession?.companyName || 'KoraPay (EMEA)',
+  );
   const [compensationRange, setCompensationRange] = useState('#250000');
   const [jobLocation, setJobLocation] = useState('Lagos');
   const [workType, setWorkType] = useState('Remote');
@@ -199,12 +485,14 @@ export function EmployerDashboard() {
   const [apiIntegrationText, setApiIntegrationText] = useState(
     'Wire TokenBucketLimiter into the checkout endpoint and handle store adapter fallbacks cleanly.',
   );
-  const [deliverablesList, setDeliverablesList] = useState<string[]>([
-    'Setup Project',
-    'Token-Bucket Middleware',
-    'Retry-After Headers',
-    'Burst-Load Edge Tests',
-    'Explanation of Approach',
+  const [deliverablesList, setDeliverablesList] = useState<
+    { id: string; label: string }[]
+  >([
+    { id: 'del-1', label: 'Setup Project' },
+    { id: 'del-2', label: 'Token-Bucket Middleware' },
+    { id: 'del-3', label: 'Retry-After Headers' },
+    { id: 'del-4', label: 'Burst-Load Edge Tests' },
+    { id: 'del-5', label: 'Explanation of Approach' },
   ]);
   const [roleExpectationsText, setRoleExpectationsText] = useState(
     'Backend Engineers must protect endpoints against bursts without blocking valid concurrent traffic.',
@@ -235,9 +523,8 @@ export function EmployerDashboard() {
     },
   ]);
 
-  const [sprintDuration, setSprintDuration] = useState<
-    '30 mins' | '45 mins' | '1 hr'
-  >('30 mins');
+  const [sprintDurationMinutes, setSprintDurationMinutes] = useState<string>('30');
+
   const [rubricRows, setRubricRows] = useState<RubricRow[]>([
     { id: 'r-1', name: 'Correctness & Edge Cases', weight: 40 },
     { id: 'r-2', name: 'Code Clarity & Modularity', weight: 35 },
@@ -247,14 +534,48 @@ export function EmployerDashboard() {
     useState(true);
 
   // Company profile state
-  const [profileCompanyName, setProfileCompanyName] = useState('KoraPay');
-  const [hiringLead, setHiringLead] = useState('Zainab Bello');
-  const [workEmail, setWorkEmail] = useState('zainab@korapay.io');
+  const [profileCompanyName, setProfileCompanyName] = useState(
+    initialEmployerSession?.companyName || 'KoraPay',
+  );
+  const [hiringLead, setHiringLead] = useState(
+    initialEmployerSession?.contactName || 'Zainab Bello',
+  );
+  const [workEmail, setWorkEmail] = useState(
+    initialEmployerSession?.email || 'zainab@korapay.io',
+  );
   const [industry, setIndustry] = useState('Payments Infrastructure');
   const [hiringRegions, setHiringRegions] = useState('Lagos, NG');
   const [minRubricScore, setMinRubricScore] = useState('85');
   const [antiMalpracticeMode, setAntiMalpracticeMode] = useState('Required');
   const [defaultSprintWindow, setDefaultSprintWindow] = useState('30 min');
+
+  useEffect(() => {
+    const syncWorkspaceState = () => {
+      const session = readActiveEmployerSession();
+      const nextEmployerId = resolveEmployerScopeId();
+
+      setActiveEmployerId(nextEmployerId);
+      setPostedJobs(readEmployerPostedJobs(nextEmployerId));
+      setVettedCandidates(readSubmittedCandidatesFromStorage());
+
+      if (!session) return;
+
+      if (session.contactName) {
+        setHiringLead(session.contactName);
+      }
+      if (session.email) {
+        setWorkEmail(session.email);
+      }
+      if (session.companyName) {
+        setProfileCompanyName(session.companyName);
+        setCompanyName(session.companyName);
+      }
+    };
+
+    syncWorkspaceState();
+    window.addEventListener('storage', syncWorkspaceState);
+    return () => window.removeEventListener('storage', syncWorkspaceState);
+  }, []);
 
   const [bannerMessage, setBannerMessage] = useState<string | null>(null);
 
@@ -263,65 +584,93 @@ export function EmployerDashboard() {
   }, [location.pathname]);
 
   const allPostedJobs = useMemo<PostedJobRow[]>(() => {
-    if (postedJobs.length === 0 && backendJobs.length === 0) {
-      return [];
-    }
+    const normalizedCompany = profileCompanyName.trim().toLowerCase();
+    const normalizedEmail = workEmail.trim().toLowerCase();
 
-    const mappedBackend: PostedJobRow[] = backendJobs.map((item, idx) => {
-      const raw = item as unknown as Record<string, unknown>;
-      const id = String(raw.id ?? `api-posted-${idx + 1}`);
-      const isLive =
-        typeof raw.isLive === 'boolean' ? raw.isLive : raw.status !== 'closed';
-      const title =
-        typeof raw.title === 'string' && raw.title.trim()
-          ? raw.title.trim()
-          : 'Open Role';
-      const company =
-        typeof raw.company === 'string' && raw.company.trim()
-          ? raw.company.trim()
-          : profileCompanyName;
-      const locationLabel =
-        typeof raw.locationLabel === 'string' && raw.locationLabel.trim()
-          ? raw.locationLabel.trim()
-          : 'Remote';
-      const sprintTitle =
-        typeof raw.sprintTitle === 'string' && raw.sprintTitle.trim()
-          ? raw.sprintTitle.trim()
-          : `${title} Sprint`;
+    const ownedBackendJobs: PostedJobRow[] = backendJobs
+      .filter((item) => {
+        const raw = item as unknown as Record<string, unknown>;
+        const ownerId = String(
+          raw.employerId ?? raw.employer_id ?? raw.ownerId ?? '',
+        )
+          .trim()
+          .toLowerCase();
+        const ownerEmail = String(
+          raw.employerEmail ?? raw.employer_email ?? '',
+        )
+          .trim()
+          .toLowerCase();
+        const itemCompany = String(raw.company ?? '').trim().toLowerCase();
 
-      return {
-        id,
-        title,
-        company,
-        location: locationLabel,
-        compensation:
-          typeof raw.compensation === 'string' ? raw.compensation : '',
-        workType: 'Remote',
-        sprintName: sprintTitle,
-        sprintBadge: isLive ? 'Live · 4 days' : 'Closed · Role filled',
-        sprintSummary: `Sprint: ${sprintTitle} · Live opening`,
-        submissionsCount:
-          typeof raw.applicantsCount === 'number' ? raw.applicantsCount : 0,
-        verifiedCount: 0,
-        status: isLive ? 'Live' : 'Closed',
-        accessOpen: isLive,
-      };
-    });
+        if (ownerId && ownerId === activeEmployerId) return true;
+        if (ownerEmail && normalizedEmail && ownerEmail === normalizedEmail) {
+          return true;
+        }
+        if (itemCompany && normalizedCompany && itemCompany === normalizedCompany) {
+          return true;
+        }
+        return false;
+      })
+      .map((item, idx) => {
+        const raw = item as unknown as Record<string, unknown>;
+        const id = String(raw.id ?? `api-posted-${idx + 1}`);
+        const isLive =
+          typeof raw.isLive === 'boolean' ? raw.isLive : raw.status !== 'closed';
+        const title =
+          typeof raw.title === 'string' && raw.title.trim()
+            ? raw.title.trim()
+            : 'Open Role';
+        const company =
+          typeof raw.company === 'string' && raw.company.trim()
+            ? raw.company.trim()
+            : profileCompanyName;
+        const locationLabel =
+          typeof raw.locationLabel === 'string' && raw.locationLabel.trim()
+            ? raw.locationLabel.trim()
+            : 'Remote';
+        const sprintTitle =
+          typeof raw.sprintTitle === 'string' && raw.sprintTitle.trim()
+            ? raw.sprintTitle.trim()
+            : `${title} Sprint`;
+
+        return {
+          id,
+          title,
+          company,
+          location: locationLabel,
+          compensation:
+            typeof raw.compensation === 'string' ? raw.compensation : '',
+          workType: 'Remote',
+          sprintName: sprintTitle,
+          sprintBadge: isLive ? 'Live · 4 days' : 'Closed · Role filled',
+          sprintSummary: `Sprint: ${sprintTitle} · Live opening`,
+          submissionsCount:
+            typeof raw.applicantsCount === 'number' ? raw.applicantsCount : 0,
+          verifiedCount: 0,
+          status: isLive ? 'Live' : 'Closed',
+          accessOpen: isLive,
+        };
+      });
 
     const byId = new Map<string, PostedJobRow>();
     for (const j of postedJobs) {
       byId.set(j.id, j);
     }
-    for (const j of mappedBackend) {
+    for (const j of ownedBackendJobs) {
       byId.set(j.id, { ...(byId.get(j.id) ?? {}), ...j });
     }
     return Array.from(byId.values());
-  }, [backendJobs, postedJobs, profileCompanyName]);
+  }, [activeEmployerId, backendJobs, postedJobs, profileCompanyName, workEmail]);
+
+  useEffect(() => {
+    writeEmployerPostedJobs(activeEmployerId, postedJobs);
+  }, [activeEmployerId, postedJobs]);
 
   const handleNavClick = useCallback(
     (section: EmployerSection) => {
       setBannerMessage(null);
       setSelectedJobForApplicants(null);
+      setVettedCandidates(readSubmittedCandidatesFromStorage());
       setActiveNav(section);
       if (section === 'posted-jobs') {
         void refetchJobs();
@@ -420,7 +769,7 @@ export function EmployerDashboard() {
     const baseRole = jobTitle.trim() || 'Backend Engineer';
     setSprintChallenge(`${baseRole} — Practical Micro-Sprint`);
     setObjectiveText(
-      `Implement a practical task for ${baseRole} within a ${sprintDuration} window that enforces clear edge-case handling and returns clear responses.`,
+      `Implement a practical task for ${baseRole} within a ${sprintDurationMinutes}-minute window that enforces clear edge-case handling and returns clear responses.`,
     );
     setApiIntegrationText(
       `Integrate the module cleanly into the service handler with safe fallback behavior.`,
@@ -429,7 +778,7 @@ export function EmployerDashboard() {
       `${baseRole} candidates should verify edge cases and document key tradeoffs.`,
     );
     setBannerMessage('Generated sprint prompt draft from role details.');
-  }, [jobTitle, sprintDuration]);
+  }, [jobTitle, sprintDurationMinutes]);
 
   const handleSaveToDraft = useCallback(() => {
     const trimmedTitle = jobTitle.trim() || 'Untitled Role Draft';
@@ -456,13 +805,49 @@ export function EmployerDashboard() {
       const trimmedTitle = jobTitle.trim() || 'Junior Backend Engineer (Node.js)';
       const trimmedSprint =
         sprintChallenge.trim() || `${trimmedTitle} Micro-Sprint`;
+      const resolvedCompany = companyName.trim() || profileCompanyName;
+      const resolvedLocation = jobLocation.trim() || 'Remote';
+      const resolvedComp = compensationRange.trim() || 'Competitive';
+
+      const jobId = `job-${Date.now()}`;
+      const parsedMinutes = Number(sprintDurationMinutes);
+      if (Number.isFinite(parsedMinutes) && parsedMinutes > 0) {
+        setEmployerSprintDuration(jobId, Math.round(parsedMinutes * 60));
+      }
+
+      const formattedInstructions = requirementsList
+        .map((req) => (req.detail ? `${req.title}: ${req.detail}` : req.title))
+        .filter(Boolean);
+
+      writePublishedEmployerJobBrief(jobId, {
+        id: jobId,
+        sprintId: jobId,
+        title: trimmedTitle,
+        company: resolvedCompany,
+        location: resolvedLocation,
+        workType,
+        compensation: resolvedComp,
+        sprintName: trimmedSprint,
+        description: roleSummary.trim() || objectiveText.trim(),
+        instructions: formattedInstructions,
+        requirements: formattedInstructions,
+        starterResources: deliverablesList.map((d, idx) => ({
+          file: `deliverable_${idx + 1}.md`,
+          tag: d.label,
+        })),
+        rubric: rubricRows.map((r) => ({
+          title: r.name,
+          weight: `${r.weight}%`,
+          description: `Evaluated at ${r.weight}% weight for ${trimmedSprint}.`,
+        })),
+      });
 
       const newJob: PostedJobRow = {
-        id: `job-${Date.now()}`,
+        id: jobId,
         title: trimmedTitle,
-        company: companyName.trim() || profileCompanyName,
-        location: jobLocation.trim() || 'Remote',
-        compensation: compensationRange.trim() || 'Competitive',
+        company: resolvedCompany,
+        location: resolvedLocation,
+        compensation: resolvedComp,
         workType,
         sprintName: trimmedSprint,
         sprintBadge: 'Live · 5 days',
@@ -472,11 +857,17 @@ export function EmployerDashboard() {
         status: 'Live',
         accessOpen: true,
       };
-      setPostedJobs((prev) => [newJob, ...prev]);
+
+      setPostedJobs((prev) => {
+        const updated = [newJob, ...prev];
+        writeEmployerPostedJobs(activeEmployerId, updated);
+        return updated;
+      });
       setActiveNav('posted-jobs');
       setBannerMessage(`Published "${newJob.title}" and micro-sprint.`);
     },
     [
+      activeEmployerId,
       navigate,
       jobTitle,
       companyName,
@@ -485,6 +876,12 @@ export function EmployerDashboard() {
       compensationRange,
       workType,
       sprintChallenge,
+      sprintDurationMinutes,
+      requirementsList,
+      roleSummary,
+      objectiveText,
+      deliverablesList,
+      rubricRows,
     ],
   );
 
@@ -590,8 +987,8 @@ export function EmployerDashboard() {
                     Vetted candidate pool
                   </h1>
                   <p className="text-xs text-slate-500">
-                    Compare emerging-market talent by verified ~30-minute
-                    practical assessment deliverables and rubric scores.
+                    Compare emerging-market talent by verified practical
+                    assessment deliverables and rubric scores.
                   </p>
                 </div>
 
@@ -614,7 +1011,9 @@ export function EmployerDashboard() {
                     {vettedCandidates.length}
                   </p>
                   <p className="mt-1 text-[10px] text-slate-400">
-                    No candidate submissions yet
+                    {vettedCandidates.length === 0
+                      ? 'No candidate submissions yet'
+                      : 'Verified workspace submissions'}
                   </p>
                 </div>
 
@@ -623,10 +1022,12 @@ export function EmployerDashboard() {
                     Median rubric score
                   </p>
                   <p className="mt-1.5 text-2xl font-bold text-[#0B7B71]">
-                    —
+                    {vettedCandidates.length > 0 ? vettedCandidates[0].score : '—'}
                   </p>
                   <p className="mt-1 text-[10px] text-slate-400">
-                    Appears once sprints are graded
+                    {vettedCandidates.length > 0
+                      ? 'Based on deliverable completion'
+                      : 'Appears once sprints are graded'}
                   </p>
                 </div>
 
@@ -635,10 +1036,14 @@ export function EmployerDashboard() {
                     Avg completion time
                   </p>
                   <p className="mt-1.5 text-2xl font-bold text-[#2B46A8]">
-                    —
+                    {vettedCandidates.length > 0
+                      ? vettedCandidates[0].duration
+                      : '—'}
                   </p>
                   <p className="mt-1 text-[10px] text-slate-400">
-                    No completed sprints recorded
+                    {vettedCandidates.length > 0
+                      ? 'Recorded in workspace session'
+                      : 'No completed sprints recorded'}
                   </p>
                 </div>
               </div>
@@ -705,7 +1110,7 @@ export function EmployerDashboard() {
                             <span>{job.location}</span>
                             <button
                               type="button"
-                              onClick={() => handleNavClick('posted-jobs')}
+                              onClick={() => handleNavClick('post-job')}
                               className="font-semibold text-[#1F53C4] hover:underline"
                             >
                               Edit sprint →
@@ -871,7 +1276,9 @@ export function EmployerDashboard() {
                     {allPostedJobs.length}
                   </p>
                   <p className="mt-1 text-[10px] text-slate-400">
-                    No roles published yet
+                    {allPostedJobs.length === 0
+                      ? 'No roles published yet'
+                      : 'Published roles across sprints'}
                   </p>
                 </div>
 
@@ -1095,7 +1502,7 @@ export function EmployerDashboard() {
                   {selectedJobForApplicants.compensation
                     ? ` · ${selectedJobForApplicants.compensation}`
                     : ''}{' '}
-                  · {selectedJobForApplicants.submissionsCount} applicants
+                  · {vettedCandidates.length} applicants
                 </p>
               </section>
 
@@ -1111,7 +1518,7 @@ export function EmployerDashboard() {
                 </div>
               ) : (
                 <div className="space-y-3">
-                  {vettedCandidates.slice(0, 3).map((cand) => (
+                  {vettedCandidates.map((cand) => (
                     <div
                       key={cand.id}
                       className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200/80 bg-white p-4"
@@ -1141,7 +1548,7 @@ export function EmployerDashboard() {
             </div>
           )}
 
-          {/* 3. POST JOB & SPRINT (Matching screenshot structure with all fields editable) */}
+          {/* 3. POST JOB & SPRINT */}
           {activeNav === 'post-job' && (
             <form onSubmit={handlePublishJobAndSprint} className="space-y-4">
               <div>
@@ -1149,8 +1556,8 @@ export function EmployerDashboard() {
                   Publish a job opening &amp; micro-sprint
                 </h1>
                 <p className="text-xs text-slate-500">
-                  Define the role and attach a 3–7 day practical simulation.
-                  Candidates solve the sprint to apply directly to your team.
+                  Define the role and attach a practical simulation. Candidates
+                  solve the sprint to apply directly to your team.
                 </p>
               </div>
 
@@ -1222,6 +1629,27 @@ export function EmployerDashboard() {
                   </div>
                 </div>
 
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <div>
+                    <label
+                      htmlFor="employer-sprint-duration"
+                      className="block text-[11px] font-medium text-slate-600"
+                    >
+                      Sprint timer duration (minutes)
+                    </label>
+                    <input
+                      id="employer-sprint-duration"
+                      type="number"
+                      min={1}
+                      required
+                      value={sprintDurationMinutes}
+                      onChange={(e) => setSprintDurationMinutes(e.target.value)}
+                      placeholder="e.g. 45"
+                      className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-[#0F172A] focus:border-[#2B46A8] focus:outline-none"
+                    />
+                  </div>
+                </div>
+
                 <div>
                   <label className="block text-[11px] font-medium text-slate-600">
                     Role summary &amp; requirements
@@ -1263,7 +1691,6 @@ export function EmployerDashboard() {
                   />
                 </div>
 
-                {/* Editable Instructions Block */}
                 <div className="space-y-3 rounded-lg border border-slate-200/80 bg-[#F8FAFC] p-4 text-xs text-slate-700">
                   <p className="font-bold text-[#0F172A]">Instructions</p>
 
@@ -1291,90 +1718,72 @@ export function EmployerDashboard() {
                     />
                   </div>
 
-                  <div className="space-y-2">
+                  <div>
                     <div className="flex items-center justify-between">
-                      <p className="text-[11px] font-semibold text-[#0F172A]">
-                        Deliverables Checklist
-                      </p>
+                      <span className="text-[11px] font-semibold text-[#0F172A]">
+                        Deliverables
+                      </span>
                       <button
                         type="button"
                         onClick={() =>
                           setDeliverablesList((prev) => [
                             ...prev,
-                            `Deliverable ${prev.length + 1}`,
+                            {
+                              id: `del-${Date.now()}`,
+                              label: `Deliverable ${prev.length + 1}`,
+                            },
                           ])
                         }
                         className="text-[10px] font-semibold text-[#1F53C4] hover:underline"
                       >
-                        + Add item
+                        + Add deliverable
                       </button>
                     </div>
-                    <div className="space-y-1.5">
-                      {deliverablesList.map((item, idx) => (
-                        <div key={idx} className="flex items-center gap-2">
-                          <span className="w-4 text-[10px] font-semibold text-slate-500">
-                            {idx + 1}.
-                          </span>
+                    <div className="mt-1.5 flex flex-wrap gap-1.5">
+                      {deliverablesList.map((del) => (
+                        <span
+                          key={del.id}
+                          className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2 py-1 text-[11px] text-slate-700"
+                        >
                           <input
                             type="text"
-                            value={item}
+                            value={del.label}
                             onChange={(e) =>
                               setDeliverablesList((prev) =>
-                                prev.map((d, i) =>
-                                  i === idx ? e.target.value : d,
+                                prev.map((item) =>
+                                  item.id === del.id
+                                    ? { ...item, label: e.target.value }
+                                    : item,
                                 ),
                               )
                             }
-                            className="flex-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] text-slate-700 focus:border-[#2B46A8] focus:outline-none"
+                            className="w-28 bg-transparent text-[11px] text-slate-700 focus:outline-none"
                           />
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setDeliverablesList((prev) =>
-                                prev.length > 1
-                                  ? prev.filter((_, i) => i !== idx)
-                                  : prev,
-                              )
-                            }
-                            aria-label="Remove deliverable"
-                            className="p-1 text-slate-400 hover:text-slate-700"
-                          >
-                            <Trash2 className="h-3 w-3" />
-                          </button>
-                        </div>
+                          {deliverablesList.length > 1 && (
+                            <button
+                              type="button"
+                              aria-label="Remove deliverable"
+                              onClick={() =>
+                                setDeliverablesList((prev) =>
+                                  prev.filter((item) => item.id !== del.id),
+                                )
+                              }
+                              className="text-slate-400 hover:text-rose-600"
+                            >
+                              ×
+                            </button>
+                          )}
+                        </span>
                       ))}
                     </div>
-                  </div>
-                </div>
-
-                {/* Editable Requirements Block */}
-                <div className="space-y-3 rounded-lg border border-slate-200/80 bg-[#F8FAFC] p-4 text-xs text-slate-700">
-                  <div className="flex items-center justify-between">
-                    <p className="font-bold text-[#0F172A]">Requirements</p>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setRequirementsList((prev) => [
-                          ...prev,
-                          {
-                            id: `req-${Date.now()}`,
-                            title: `${prev.length + 1}. New Requirement`,
-                            detail: 'Specify expected behavior or constraint.',
-                          },
-                        ])
-                      }
-                      className="text-[10px] font-semibold text-[#1F53C4] hover:underline"
-                    >
-                      + Add requirement
-                    </button>
                   </div>
 
                   <div>
                     <label className="block text-[11px] font-semibold text-[#0F172A]">
                       Role Expectations
                     </label>
-                    <textarea
-                      rows={2}
+                    <input
+                      type="text"
                       value={roleExpectationsText}
                       onChange={(e) => setRoleExpectationsText(e.target.value)}
                       className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-[11px] text-slate-700 focus:border-[#2B46A8] focus:outline-none"
@@ -1382,167 +1791,145 @@ export function EmployerDashboard() {
                   </div>
 
                   <div className="space-y-2">
+                    <div className="flex items-center justify-between">
+                      <span className="text-[11px] font-semibold text-[#0F172A]">
+                        Requirements &amp; Specifications
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setRequirementsList((prev) => [
+                            ...prev,
+                            {
+                              id: `req-${Date.now()}`,
+                              title: `${prev.length + 1}. Additional Rule`,
+                              detail: 'Describe expected behavior and edge cases.',
+                            },
+                          ])
+                        }
+                        className="text-[10px] font-semibold text-[#1F53C4] hover:underline"
+                      >
+                        + Add requirement
+                      </button>
+                    </div>
+
                     {requirementsList.map((req) => (
                       <div
                         key={req.id}
-                        className="space-y-1.5 rounded-lg border border-slate-200/70 bg-white p-2.5"
+                        className="grid grid-cols-1 gap-2 rounded-md border border-slate-200/80 bg-white p-2.5 sm:grid-cols-12"
                       >
-                        <div className="flex items-center gap-2">
-                          <input
-                            type="text"
-                            value={req.title}
-                            onChange={(e) =>
-                              setRequirementsList((prev) =>
-                                prev.map((r) =>
-                                  r.id === req.id
-                                    ? { ...r, title: e.target.value }
-                                    : r,
-                                ),
-                              )
-                            }
-                            className="flex-1 rounded border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-semibold text-[#0F172A] focus:border-[#2B46A8] focus:outline-none"
-                          />
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setRequirementsList((prev) =>
-                                prev.length > 1
-                                  ? prev.filter((r) => r.id !== req.id)
-                                  : prev,
-                              )
-                            }
-                            aria-label="Remove requirement"
-                            className="p-1 text-slate-400 hover:text-slate-700"
-                          >
-                            <Trash2 className="h-3 w-3" />
-                          </button>
-                        </div>
                         <input
                           type="text"
-                          value={req.detail}
+                          value={req.title}
                           onChange={(e) =>
                             setRequirementsList((prev) =>
-                              prev.map((r) =>
-                                r.id === req.id
-                                  ? { ...r, detail: e.target.value }
-                                  : r,
+                              prev.map((item) =>
+                                item.id === req.id
+                                  ? { ...item, title: e.target.value }
+                                  : item,
                               ),
                             )
                           }
-                          className="w-full rounded border border-slate-200 bg-white px-2.5 py-1 text-[11px] text-slate-600 focus:border-[#2B46A8] focus:outline-none"
+                          className="rounded border border-slate-200 px-2 py-1 text-[11px] font-semibold text-slate-800 sm:col-span-4"
                         />
+                        <div className="flex items-center gap-1.5 sm:col-span-8">
+                          <input
+                            type="text"
+                            value={req.detail}
+                            onChange={(e) =>
+                              setRequirementsList((prev) =>
+                                prev.map((item) =>
+                                  item.id === req.id
+                                    ? { ...item, detail: e.target.value }
+                                    : item,
+                                ),
+                              )
+                            }
+                            className="w-full rounded border border-slate-200 px-2 py-1 text-[11px] text-slate-700"
+                          />
+                          {requirementsList.length > 1 && (
+                            <button
+                              type="button"
+                              aria-label="Remove requirement"
+                              onClick={() =>
+                                setRequirementsList((prev) =>
+                                  prev.filter((item) => item.id !== req.id),
+                                )
+                              }
+                              className="p-1 text-slate-400 hover:text-rose-600"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
+                          )}
+                        </div>
                       </div>
                     ))}
                   </div>
                 </div>
 
-                {/* Sprint window */}
-                <div>
-                  <p className="text-[11px] font-semibold text-slate-700">
-                    Sprint window
-                  </p>
-                  <div className="mt-1.5 flex items-center gap-2">
-                    {(['30 mins', '45 mins', '1 hr'] as const).map((win) => (
-                      <button
-                        key={win}
-                        type="button"
-                        onClick={() => setSprintDuration(win)}
-                        className={`rounded-full px-3 py-1 text-xs font-semibold ${
-                          sprintDuration === win
-                            ? 'bg-[#2B46A8] text-white'
-                            : 'bg-[#F5F7F9] text-slate-600'
-                        }`}
-                      >
-                        {win}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-
-                {/* Evaluation rubric & criteria */}
-                <div className="space-y-2.5 border-t border-slate-100 pt-3">
+                {/* Evaluation Rubric */}
+                <div className="space-y-2 rounded-lg border border-slate-200/80 bg-[#F8FAFC] p-4">
                   <div className="flex items-center justify-between">
-                    <div>
-                      <h3 className="text-xs font-bold text-[#0F172A]">
-                        Evaluation rubric &amp; criteria
-                      </h3>
-                      <p className="text-[10px] text-slate-500">
-                        Define how automated and rubric checks weight each
-                        submission.
-                      </p>
-                    </div>
-                    <div className="flex items-center gap-2">
-                      <span className="rounded-full bg-[#DCECE9] px-2.5 py-0.5 text-[10px] font-semibold text-[#0B7B71]">
-                        Total: {totalRubricWeight}%
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setRubricRows((prev) => [
-                            ...prev,
-                            {
-                              id: `r-${Date.now()}`,
-                              name: 'New Criterion',
-                              weight: 0,
-                            },
-                          ])
-                        }
-                        className="inline-flex items-center gap-1 rounded-lg bg-[#E8ECFA] px-2.5 py-1 text-[11px] font-semibold text-[#1F53C4]"
-                      >
-                        <Plus className="h-3 w-3" />
-                        <span>Add criterion</span>
-                      </button>
-                    </div>
+                    <span className="text-xs font-bold text-[#0F172A]">
+                      Evaluation rubric
+                    </span>
+                    <span className="text-[11px] font-semibold text-[#0B7B71]">
+                      Total weight: {totalRubricWeight}%
+                    </span>
                   </div>
 
                   {rubricRows.map((row) => (
-                    <div key={row.id} className="flex items-center gap-2">
+                    <div
+                      key={row.id}
+                      className="flex items-center justify-between gap-2 rounded-md border border-slate-200/80 bg-white px-3 py-2 text-xs"
+                    >
                       <input
                         type="text"
                         value={row.name}
                         onChange={(e) =>
                           setRubricRows((prev) =>
-                            prev.map((item) =>
-                              item.id === row.id
-                                ? { ...item, name: e.target.value }
-                                : item,
+                            prev.map((r) =>
+                              r.id === row.id
+                                ? { ...r, name: e.target.value }
+                                : r,
                             ),
                           )
                         }
-                        className="flex-1 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs text-[#0F172A] focus:border-[#2B46A8] focus:outline-none"
+                        className="flex-1 text-xs font-medium text-slate-800 focus:outline-none"
                       />
-                      <input
-                        type="number"
-                        value={row.weight}
-                        onChange={(e) =>
-                          setRubricRows((prev) =>
-                            prev.map((item) =>
-                              item.id === row.id
-                                ? {
-                                    ...item,
-                                    weight: Number(e.target.value) || 0,
-                                  }
-                                : item,
-                            ),
-                          )
-                        }
-                        className="w-16 rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-center text-xs text-[#0F172A] focus:border-[#2B46A8] focus:outline-none"
-                      />
-                      <span className="text-[11px] text-slate-400">%</span>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setRubricRows((prev) =>
-                            prev.length > 1
-                              ? prev.filter((item) => item.id !== row.id)
-                              : prev,
-                          )
-                        }
-                        aria-label="Remove criterion"
-                        className="p-1.5 text-slate-400 hover:text-slate-700"
-                      >
-                        <Trash2 className="h-3.5 w-3.5" />
-                      </button>
+                      <div className="flex items-center gap-1">
+                        <input
+                          type="number"
+                          min={0}
+                          max={100}
+                          value={row.weight}
+                          onChange={(e) =>
+                            setRubricRows((prev) =>
+                              prev.map((r) =>
+                                r.id === row.id
+                                  ? { ...r, weight: Number(e.target.value) || 0 }
+                                  : r,
+                              ),
+                            )
+                          }
+                          className="w-14 rounded border border-slate-200 px-2 py-0.5 text-right text-xs font-semibold text-[#1F53C4]"
+                        />
+                        <span className="text-[11px] text-slate-500">%</span>
+                      </div>
+                      {rubricRows.length > 1 && (
+                        <button
+                          type="button"
+                          aria-label="Remove criterion"
+                          onClick={() =>
+                            setRubricRows((prev) =>
+                              prev.filter((r) => r.id !== row.id),
+                            )
+                          }
+                          className="p-1.5 text-slate-400 hover:text-slate-700"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      )}
                     </div>
                   ))}
                 </div>
@@ -1632,23 +2019,39 @@ export function EmployerDashboard() {
                       </p>
                     </div>
 
-                    <button
-                      type="button"
-                      onClick={() => {
-                        handleToggleShortlist(selectedCandidate.id);
-                        setBannerMessage(
-                          `Updated shortlist status for ${selectedCandidate.code}.`,
-                        );
-                      }}
-                      className="inline-flex items-center gap-1.5 rounded-lg bg-[#2B46A8] px-4 py-2 text-xs font-semibold text-white hover:bg-[#22388A]"
-                    >
-                      <Bookmark className="h-3.5 w-3.5" />
-                      <span>
-                        {shortlistedIds.includes(selectedCandidate.id)
-                          ? 'Shortlisted for interview'
-                          : 'Shortlist for interview'}
-                      </span>
-                    </button>
+                    <div className="flex flex-wrap items-center gap-2">
+                      {selectedCandidate.reportId && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            navigate(
+                              `/candidate/reports/${selectedCandidate.reportId}`,
+                            )
+                          }
+                          className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                        >
+                          <span>Full report</span>
+                          <ExternalLink className="h-3.5 w-3.5" />
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          handleToggleShortlist(selectedCandidate.id);
+                          setBannerMessage(
+                            `Updated shortlist status for ${selectedCandidate.code}.`,
+                          );
+                        }}
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-[#2B46A8] px-4 py-2 text-xs font-semibold text-white hover:bg-[#22388A]"
+                      >
+                        <Bookmark className="h-3.5 w-3.5" />
+                        <span>
+                          {shortlistedIds.includes(selectedCandidate.id)
+                            ? 'Shortlisted for interview'
+                            : 'Shortlist for interview'}
+                        </span>
+                      </button>
+                    </div>
                   </section>
 
                   <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
@@ -1659,7 +2062,7 @@ export function EmployerDashboard() {
                             Standardised assessment results
                           </h2>
                           <span className="text-[10px] text-slate-400">
-                            3 scored criteria
+                            {selectedCandidate.criteria.length} scored criteria
                           </span>
                         </div>
 
@@ -1704,20 +2107,9 @@ export function EmployerDashboard() {
                           <p className="text-[11px] font-bold text-[#0F172A]">
                             Candidate explanation of approach
                           </p>
-                          <p className="mt-1 text-[11px] italic leading-relaxed text-slate-600">
-                            &ldquo;{selectedCandidate.explanation}&rdquo;
+                          <p className="mt-1 whitespace-pre-wrap text-[11px] leading-relaxed text-slate-600">
+                            {selectedCandidate.explanation}
                           </p>
-                        </div>
-                        <div className="flex items-center justify-between rounded-lg bg-[#F8FAFC] px-3.5 py-2.5 text-xs">
-                          <div>
-                            <p className="font-bold text-[#0F172A]">
-                              Submitted Code Repository · rate-limiter-task
-                            </p>
-                            <p className="text-[10px] text-slate-500">
-                              Node.js · TypeScript · Verified submission
-                            </p>
-                          </div>
-                          <ExternalLink className="h-3.5 w-3.5 text-slate-400" />
                         </div>
                       </section>
                     </div>
@@ -1730,7 +2122,7 @@ export function EmployerDashboard() {
                         </div>
                         <div className="flex items-center justify-between rounded-lg bg-[#F8FAFC] px-3 py-2 text-[11px]">
                           <span className="text-slate-600">
-                            Incremental commit cadence
+                            Deliverable progress
                           </span>
                           <span className="font-bold text-[#0B7B71]">
                             {selectedCandidate.commits}
@@ -2227,6 +2619,29 @@ export function EmployerDashboard() {
                       placeholder="e.g., Lagos, NG"
                       className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-[#0F172A]"
                     />
+                  </div>
+
+                  <div className="pt-1">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        persistEmployerProfileRecord(activeEmployerId, {
+                          contactName: hiringLead.trim() || 'Hiring Lead',
+                          email: workEmail.trim(),
+                          companyName:
+                            profileCompanyName.trim() || 'Employer Workspace',
+                        });
+                        if (profileCompanyName.trim()) {
+                          setCompanyName(profileCompanyName.trim());
+                        }
+                        setBannerMessage(
+                          'Saved company & hiring lead settings.',
+                        );
+                      }}
+                      className="w-full rounded-lg bg-[#2B46A8] px-4 py-2 text-xs font-semibold text-white hover:bg-[#22388A]"
+                    >
+                      Save settings
+                    </button>
                   </div>
                 </section>
               </div>

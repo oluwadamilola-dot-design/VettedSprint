@@ -14,7 +14,6 @@ import {
   ArrowLeft,
   Check,
   Plus,
-  X,
   Download,
   ThumbsUp,
   TrendingUp,
@@ -160,6 +159,19 @@ interface VerifiedSprintItem {
   scoreLabel: string;
   badgeTone: 'teal' | 'blue';
 }
+
+const LOCATION_TIMEZONE_OPTIONS = [
+  'Lagos, Nigeria (UTC+1 / WAT)',
+  'Abuja, Nigeria (UTC+1 / WAT)',
+  'Nairobi, Kenya (UTC+3 / EAT)',
+  'Accra, Ghana (UTC+0 / GMT)',
+  'Cape Town, South Africa (UTC+2 / SAST)',
+  'London, United Kingdom (UTC+0 / GMT)',
+  'Berlin, Germany (UTC+1 / CET)',
+  'Toronto, Canada (UTC-5 / EST)',
+  'New York, USA (UTC-5 / EST)',
+  'San Francisco, USA (UTC-8 / PST)',
+] as const;
 
 const VERIFIED_MICRO_SPRINTS: VerifiedSprintItem[] = [];
 
@@ -727,8 +739,9 @@ const NAV_ITEMS: { id: NavSection; label: string; icon: typeof LayoutGrid }[] = 
 ];
 
 function formatTimer(totalSeconds: number): string {
-  const mins = Math.floor(totalSeconds / 60);
-  const secs = totalSeconds % 60;
+  const safeSeconds = Math.max(0, Math.floor(totalSeconds));
+  const mins = Math.floor(safeSeconds / 60);
+  const secs = safeSeconds % 60;
   return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
 }
 
@@ -751,7 +764,10 @@ function resolveTrackOptionLabel(option: TrackOption | string): string {
 
 function resolveTrackOptionKey(option: TrackOption | string): string {
   if (typeof option === 'string') return option;
-  if ('id' in option && (typeof option.id === 'string' || typeof option.id === 'number')) {
+  if (
+    'id' in option &&
+    (typeof option.id === 'string' || typeof option.id === 'number')
+  ) {
     return String(option.id);
   }
   return resolveTrackOptionLabel(option);
@@ -792,12 +808,67 @@ function resolveNavFromLocation(
   return 'dashboard';
 }
 
-function setStartedSprint(sprintId: string) {
+function getSubmittedSprintIds(): string[] {
+  if (typeof window === 'undefined') return [];
   try {
-    sessionStorage.setItem('vettedsprint_started_assessment', 'true');
-    sessionStorage.setItem('vettedsprint_active_sprint_id', sprintId);
-    sessionStorage.removeItem('vettedsprint_workspace_readonly');
-    sessionStorage.removeItem('vettedsprint_viewed_submission_id');
+    const submittedListRaw = sessionStorage.getItem(
+      'vettedsprint_submitted_sprints',
+    );
+    const ids = new Set<string>();
+
+    if (submittedListRaw) {
+      const parsed = JSON.parse(submittedListRaw);
+      if (Array.isArray(parsed)) {
+        for (const entry of parsed) {
+          if (typeof entry === 'string' && entry.trim()) {
+            ids.add(entry.trim());
+          }
+        }
+      }
+    }
+
+    const singleSubmitted = sessionStorage
+      .getItem('vettedsprint_submitted_sprint_id')
+      ?.trim();
+    if (singleSubmitted) {
+      ids.add(singleSubmitted);
+    }
+
+    if (sessionStorage.getItem('vettedsprint_sprint_submitted') === 'true') {
+      const activeId = sessionStorage
+        .getItem('vettedsprint_active_sprint_id')
+        ?.trim();
+      if (activeId) {
+        ids.add(activeId);
+      }
+    }
+
+    return Array.from(ids);
+  } catch {
+    return [];
+  }
+}
+
+function markSprintSubmittedInStorage(sprintId: string, finalElapsed: number) {
+  try {
+    const existing = new Set(getSubmittedSprintIds());
+    existing.add(sprintId);
+    sessionStorage.setItem(
+      'vettedsprint_submitted_sprints',
+      JSON.stringify(Array.from(existing)),
+    );
+    sessionStorage.setItem('vettedsprint_sprint_submitted', 'true');
+    sessionStorage.setItem('vettedsprint_submitted_sprint_id', sprintId);
+    sessionStorage.setItem(
+      `vettedsprint_elapsed_${sprintId}`,
+      String(Math.max(0, Math.floor(finalElapsed))),
+    );
+    sessionStorage.setItem(
+      'vettedsprint_elapsed_seconds',
+      String(Math.max(0, Math.floor(finalElapsed))),
+    );
+    sessionStorage.removeItem(`vettedsprint_timer_started_at_${sprintId}`);
+    sessionStorage.removeItem('vettedsprint_timer_started_at');
   } catch {
     // ignore storage errors
   }
@@ -806,14 +877,97 @@ function setStartedSprint(sprintId: string) {
 function getStartedSprintId(): string | null {
   if (typeof window === 'undefined') return null;
   try {
+    const submittedIds = new Set(getSubmittedSprintIds());
     const started =
       sessionStorage.getItem('vettedsprint_started_assessment') === 'true';
     const activeId =
       sessionStorage.getItem('vettedsprint_active_sprint_id')?.trim() || '';
     if (!started || !activeId) return null;
+    if (submittedIds.has(activeId)) return null;
     return activeId;
   } catch {
     return null;
+  }
+}
+
+function readPersistedElapsedSeconds(sprintId: string | null): {
+  seconds: number;
+  isTicking: boolean;
+} {
+  if (typeof window === 'undefined' || !sprintId) {
+    return { seconds: 0, isTicking: false };
+  }
+
+  try {
+    const submittedIds = new Set(getSubmittedSprintIds());
+    const isSubmitted = submittedIds.has(sprintId);
+
+    const perSprintRaw =
+      sessionStorage.getItem(`vettedsprint_elapsed_${sprintId}`) ??
+      sessionStorage.getItem(`vettedsprint_timer_${sprintId}`) ??
+      sessionStorage.getItem('vettedsprint_elapsed_seconds');
+
+    let baseSeconds = 0;
+    if (perSprintRaw !== null) {
+      const parsed = Number(perSprintRaw);
+      if (Number.isFinite(parsed) && parsed >= 0) {
+        baseSeconds = Math.floor(parsed);
+      }
+    }
+
+    if (isSubmitted) {
+      return { seconds: baseSeconds, isTicking: false };
+    }
+
+    const startedAtRaw =
+      sessionStorage.getItem(`vettedsprint_timer_started_at_${sprintId}`) ??
+      sessionStorage.getItem('vettedsprint_timer_started_at');
+
+    if (startedAtRaw) {
+      const startedAtMs = Number(startedAtRaw);
+      if (Number.isFinite(startedAtMs) && startedAtMs > 0) {
+        const deltaSeconds = Math.max(
+          0,
+          Math.floor((Date.now() - startedAtMs) / 1000),
+        );
+        return { seconds: baseSeconds + deltaSeconds, isTicking: true };
+      }
+    }
+
+    return { seconds: baseSeconds, isTicking: true };
+  } catch {
+    return { seconds: 0, isTicking: false };
+  }
+}
+
+function setStartedSprint(sprintId: string) {
+  try {
+    const remainingSubmitted = getSubmittedSprintIds().filter(
+      (id) => id !== sprintId,
+    );
+    sessionStorage.setItem(
+      'vettedsprint_submitted_sprints',
+      JSON.stringify(remainingSubmitted),
+    );
+    if (
+      sessionStorage.getItem('vettedsprint_submitted_sprint_id') === sprintId
+    ) {
+      sessionStorage.removeItem('vettedsprint_submitted_sprint_id');
+    }
+    sessionStorage.removeItem('vettedsprint_sprint_submitted');
+    sessionStorage.setItem('vettedsprint_started_assessment', 'true');
+    sessionStorage.setItem('vettedsprint_active_sprint_id', sprintId);
+    sessionStorage.removeItem('vettedsprint_workspace_readonly');
+    sessionStorage.removeItem('vettedsprint_viewed_submission_id');
+    sessionStorage.setItem(`vettedsprint_elapsed_${sprintId}`, '0');
+    sessionStorage.setItem('vettedsprint_elapsed_seconds', '0');
+    sessionStorage.setItem(
+      `vettedsprint_timer_started_at_${sprintId}`,
+      String(Date.now()),
+    );
+    sessionStorage.setItem('vettedsprint_timer_started_at', String(Date.now()));
+  } catch {
+    // ignore storage errors
   }
 }
 
@@ -824,16 +978,26 @@ export function CandidateDashboard() {
   const { reportId } = useParams();
   const locationState = (location.state as CandidateNavState | null) ?? null;
 
+  const [submittedSprintIds, setSubmittedSprintIds] = useState<string[]>(() =>
+    getSubmittedSprintIds(),
+  );
   const [activeSprintId, setActiveSprintId] = useState<string | null>(() =>
     getStartedSprintId(),
   );
 
-  const hasStartedAssessment = Boolean(activeSprintId);
+  const isActiveSprintSubmitted = useMemo(() => {
+    if (!activeSprintId) return false;
+    return submittedSprintIds.includes(activeSprintId);
+  }, [activeSprintId, submittedSprintIds]);
+
+  const hasStartedAssessment = Boolean(
+    activeSprintId && !isActiveSprintSubmitted,
+  );
 
   const activeSprintOpening = useMemo(() => {
-    if (!activeSprintId) return null;
+    if (!hasStartedAssessment || !activeSprintId) return null;
     return JOB_OPENINGS.find((job) => job.sprintId === activeSprintId) ?? null;
-  }, [activeSprintId]);
+  }, [hasStartedAssessment, activeSprintId]);
 
   const storedAuth = useMemo(() => {
     try {
@@ -845,6 +1009,7 @@ export function CandidateDashboard() {
             track?: string;
             tracks?: string[];
             demonstratedSkills?: string[];
+            location?: string;
           })
         : null;
     } catch {
@@ -868,9 +1033,17 @@ export function CandidateDashboard() {
   const [profileTrack, setProfileTrack] = useState(
     () => selectedTracks[0] || 'Backend Engineering',
   );
-  const [profileLocation, setProfileLocation] = useState(
-    'Lagos, Nigeria (UTC+1)',
-  );
+  const [profileLocation, setProfileLocation] = useState<string>(() => {
+    if (
+      storedAuth?.location &&
+      (LOCATION_TIMEZONE_OPTIONS as readonly string[]).includes(
+        storedAuth.location,
+      )
+    ) {
+      return storedAuth.location;
+    }
+    return LOCATION_TIMEZONE_OPTIONS[0];
+  });
 
   const demonstratedSkills = useMemo<string[]>(() => {
     return Array.isArray(storedAuth?.demonstratedSkills)
@@ -910,10 +1083,18 @@ export function CandidateDashboard() {
   const [selectedTrack, setSelectedTrack] = useState<TrackFilter>('All roles');
   const [searchQuery, setSearchQuery] = useState('');
   const [historySearch, setHistorySearch] = useState('');
-  const [timerRunning, setTimerRunning] = useState(() =>
-    Boolean(getStartedSprintId()),
+
+  const initialTimerState = useMemo(() => {
+    const sid = getStartedSprintId();
+    return readPersistedElapsedSeconds(sid);
+  }, []);
+
+  const [elapsedSeconds, setElapsedSeconds] = useState<number>(
+    initialTimerState.seconds,
   );
-  const [elapsedSeconds, setElapsedSeconds] = useState<number>(0);
+  const [timerRunning, setTimerRunning] = useState<boolean>(
+    initialTimerState.isTicking,
+  );
   const [selectedItem, setSelectedItem] = useState<AssessmentHistoryItem | null>(
     null,
   );
@@ -922,15 +1103,51 @@ export function CandidateDashboard() {
     () => locationState?.workspaceBlockedNotice || null,
   );
 
+  const persistProfileState = useCallback(
+    (
+      nextName: string,
+      nextEmail: string,
+      nextTrack: string,
+      nextTracks: string[],
+      nextLocation: string,
+    ) => {
+      const savedTracks = saveCandidateTracks(nextTracks);
+      try {
+        localStorage.setItem(
+          'vettedsprint_auth',
+          JSON.stringify({
+            ...(storedAuth ?? {}),
+            name: nextName.trim() || 'Amara Okafor',
+            email: nextEmail.trim() || 'Amaraokafor@gmail.com',
+            track: savedTracks[0] || nextTrack.trim() || 'Backend Engineering',
+            tracks: savedTracks,
+            demonstratedSkills,
+            location: nextLocation,
+          }),
+        );
+      } catch {
+        // ignore storage errors
+      }
+    },
+    [storedAuth, demonstratedSkills],
+  );
+
   const syncSprintSession = useCallback(() => {
+    const latestSubmitted = getSubmittedSprintIds();
+    setSubmittedSprintIds(latestSubmitted);
+
     const nextSprintId = getStartedSprintId();
     setActiveSprintId(nextSprintId);
-    setTimerRunning(Boolean(nextSprintId));
+
+    const timerSnapshot = readPersistedElapsedSeconds(nextSprintId);
+    setElapsedSeconds(timerSnapshot.seconds);
+    setTimerRunning(Boolean(nextSprintId) && timerSnapshot.isTicking);
   }, []);
 
   const beginSprintSession = useCallback(
     (sprintId: string) => {
       setStartedSprint(sprintId);
+      setSubmittedSprintIds((prev) => prev.filter((id) => id !== sprintId));
       setActiveSprintId(sprintId);
       setElapsedSeconds(0);
       setTimerRunning(true);
@@ -967,16 +1184,46 @@ export function CandidateDashboard() {
 
   useEffect(() => {
     window.addEventListener('focus', syncSprintSession);
-    return () => window.removeEventListener('focus', syncSprintSession);
+    window.addEventListener('storage', syncSprintSession);
+    return () => {
+      window.removeEventListener('focus', syncSprintSession);
+      window.removeEventListener('storage', syncSprintSession);
+    };
   }, [syncSprintSession]);
 
   useEffect(() => {
-    if (!timerRunning) return;
+    if (!timerRunning || !hasStartedAssessment || isActiveSprintSubmitted) {
+      return;
+    }
+
     const interval = window.setInterval(() => {
-      setElapsedSeconds((prev) => prev + 1);
+      setElapsedSeconds((prev) => {
+        const next = prev + 1;
+        if (activeSprintId) {
+          try {
+            sessionStorage.setItem(
+              `vettedsprint_elapsed_${activeSprintId}`,
+              String(next),
+            );
+            sessionStorage.setItem(
+              'vettedsprint_elapsed_seconds',
+              String(next),
+            );
+          } catch {
+            // ignore storage errors
+          }
+        }
+        return next;
+      });
     }, 1000);
+
     return () => window.clearInterval(interval);
-  }, [timerRunning]);
+  }, [
+    timerRunning,
+    hasStartedAssessment,
+    isActiveSprintSubmitted,
+    activeSprintId,
+  ]);
 
   useEffect(() => {
     if (!inspectedSubmission && !selectedItem) return;
@@ -1018,9 +1265,17 @@ export function CandidateDashboard() {
       const next = exists
         ? prev.filter((t) => t !== trackLabel)
         : [...prev, trackLabel];
-      setProfileTrack(next[0] || 'Backend Engineering');
+      const nextPrimary = next[0] || 'Backend Engineering';
+      setProfileTrack(nextPrimary);
       setSelectedTrack('All roles');
       setInspectingJob(null);
+      persistProfileState(
+        profileName,
+        profileEmail,
+        nextPrimary,
+        next,
+        profileLocation,
+      );
       return next;
     });
   }
@@ -1111,26 +1366,15 @@ export function CandidateDashboard() {
     });
   }
 
-  function handleSavePreference(e: React.FormEvent) {
-    e.preventDefault();
-    const savedTracks = saveCandidateTracks(selectedTracks);
-    try {
-      localStorage.setItem(
-        'vettedsprint_auth',
-        JSON.stringify({
-          ...(storedAuth ?? {}),
-          name: profileName.trim() || 'Amara Okafor',
-          email: profileEmail.trim() || 'Amaraokafor@gmail.com',
-          track: savedTracks[0] || profileTrack.trim() || 'Backend Engineering',
-          tracks: savedTracks,
-          demonstratedSkills,
-          location: profileLocation.trim() || 'Lagos, Nigeria (UTC+1)',
-        }),
-      );
-    } catch {
-      // ignore storage quota errors
-    }
-    setBannerMessage('Profile preferences & active tracks saved.');
+  function handleCompleteSprintSubmission() {
+    if (!activeSprintId) return;
+    setTimerRunning(false);
+    markSprintSubmittedInStorage(activeSprintId, elapsedSeconds);
+    setSubmittedSprintIds(getSubmittedSprintIds());
+    setActiveSprintId(null);
+    setBannerMessage(
+      `Sprint submitted at ${formatTimer(elapsedSeconds)}. Timer stopped.`,
+    );
   }
 
   function openReport(nextReportId: string) {
@@ -1193,7 +1437,7 @@ export function CandidateDashboard() {
           state: { section: 'job-openings', activeTab: 'job-openings' },
         });
         setBannerMessage(
-          'You have not started an assessment yet. Choose a role in Job openings and click "Begin assessment" to open the workspace.',
+          'No unfinished sprint in progress. Choose a role in Job openings and click "Begin assessment" to open the workspace.',
         );
         return;
       }
@@ -1255,10 +1499,17 @@ export function CandidateDashboard() {
       sessionStorage.removeItem('vettedsprint_active_sprint_id');
       sessionStorage.removeItem('vettedsprint_workspace_readonly');
       sessionStorage.removeItem('vettedsprint_viewed_submission_id');
+      sessionStorage.removeItem('vettedsprint_sprint_submitted');
+      sessionStorage.removeItem('vettedsprint_submitted_sprint_id');
+      sessionStorage.removeItem('vettedsprint_submitted_sprints');
+      sessionStorage.removeItem('vettedsprint_elapsed_seconds');
+      sessionStorage.removeItem('vettedsprint_timer_started_at');
     } catch {
       // ignore storage errors
     }
     setActiveSprintId(null);
+    setSubmittedSprintIds([]);
+    setElapsedSeconds(0);
     setTimerRunning(false);
     navigate('/login');
   }
@@ -1279,7 +1530,7 @@ export function CandidateDashboard() {
     if (activeNav === 'feedback-report')
       return 'Detailed skill evaluation, rubric breakdown, and submitted work.';
     if (activeNav === 'profile')
-      return 'Manage your candidate profile, select one or more tracks, and save preferences.';
+      return 'Manage your candidate profile, select one or more tracks, and choose your location and timezone.';
     return 'Pick a role from Job openings to begin your first ~30-minute practical assessment.';
   }, [activeNav]);
 
@@ -1295,6 +1546,10 @@ export function CandidateDashboard() {
   const isSubmittedInspectedItem = inspectedSubmission
     ? inspectedSubmission.status !== 'In Progress'
     : false;
+
+  const completedAssessmentsTotal =
+    ASSESSMENT_HISTORY.filter((item) => item.status === 'Verified').length +
+    submittedSprintIds.length;
 
   return (
     <div className="flex min-h-screen bg-[#F4F8F7] text-[#0F172A]">
@@ -1427,14 +1682,14 @@ export function CandidateDashboard() {
                     Completed assessments
                   </p>
                   <p className="mt-2 text-2xl font-bold text-[#0F172A]">
-                    {
-                      ASSESSMENT_HISTORY.filter(
-                        (item) => item.status === 'Verified',
-                      ).length
-                    }
+                    {completedAssessmentsTotal}
                   </p>
                   <p className="mt-1.5 text-[11px] text-slate-600">
-                    No sprints submitted yet
+                    {completedAssessmentsTotal === 0
+                      ? 'No sprints submitted yet'
+                      : `${completedAssessmentsTotal} sprint${
+                          completedAssessmentsTotal === 1 ? '' : 's'
+                        } submitted`}
                   </p>
                 </div>
 
@@ -1461,13 +1716,15 @@ export function CandidateDashboard() {
                   </p>
                   <p className="mt-1.5 text-[11px] text-slate-600">
                     {activeSprintOpening
-                      ? `Sprint: ${activeSprintOpening.sprintName}`
+                      ? timerRunning
+                        ? `Running · ${activeSprintOpening.sprintName}`
+                        : `Paused · ${activeSprintOpening.sprintName}`
                       : 'No active sprint in progress'}
                   </p>
                 </div>
               </div>
 
-              {activeSprintOpening ? (
+              {activeSprintOpening && !isActiveSprintSubmitted ? (
                 <section className="rounded-xl border border-[#0B7B71]/30 bg-[#F3FAF9] p-5">
                   <div className="flex flex-wrap items-center justify-between gap-4">
                     <div>
@@ -2403,10 +2660,7 @@ export function CandidateDashboard() {
                   </section>
                 </div>
 
-                <form
-                  onSubmit={handleSavePreference}
-                  className="space-y-3.5 rounded-xl border border-slate-200/70 bg-white p-5 lg:col-span-5"
-                >
+                <div className="space-y-3.5 rounded-xl border border-slate-200/70 bg-white p-5 lg:col-span-5">
                   <h3 className="text-sm font-bold text-[#0F172A]">Profile</h3>
 
                   <div>
@@ -2420,7 +2674,17 @@ export function CandidateDashboard() {
                       id="candidate-display-name"
                       type="text"
                       value={profileName}
-                      onChange={(e) => setProfileName(e.target.value)}
+                      onChange={(e) => {
+                        const nextName = e.target.value;
+                        setProfileName(nextName);
+                        persistProfileState(
+                          nextName,
+                          profileEmail,
+                          profileTrack,
+                          selectedTracks,
+                          profileLocation,
+                        );
+                      }}
                       className="mt-1 w-full rounded-[6px] border border-slate-200 bg-white px-3 py-2 text-xs text-[#0F172A] focus:border-[#0B7B71] focus:outline-none"
                     />
                   </div>
@@ -2436,7 +2700,17 @@ export function CandidateDashboard() {
                       id="candidate-email"
                       type="email"
                       value={profileEmail}
-                      onChange={(e) => setProfileEmail(e.target.value)}
+                      onChange={(e) => {
+                        const nextEmail = e.target.value;
+                        setProfileEmail(nextEmail);
+                        persistProfileState(
+                          profileName,
+                          nextEmail,
+                          profileTrack,
+                          selectedTracks,
+                          profileLocation,
+                        );
+                      }}
                       className="mt-1 w-full rounded-[6px] border border-slate-200 bg-white px-3 py-2 text-xs text-[#0F172A] focus:border-[#0B7B71] focus:outline-none"
                     />
                   </div>
@@ -2452,7 +2726,17 @@ export function CandidateDashboard() {
                       id="candidate-track"
                       type="text"
                       value={profileTrack}
-                      onChange={(e) => setProfileTrack(e.target.value)}
+                      onChange={(e) => {
+                        const nextTrack = e.target.value;
+                        setProfileTrack(nextTrack);
+                        persistProfileState(
+                          profileName,
+                          profileEmail,
+                          nextTrack,
+                          selectedTracks,
+                          profileLocation,
+                        );
+                      }}
                       className="mt-1 w-full rounded-[6px] border border-slate-200 bg-white px-3 py-2 text-xs text-[#0F172A] focus:border-[#0B7B71] focus:outline-none"
                     />
                   </div>
@@ -2464,25 +2748,45 @@ export function CandidateDashboard() {
                     >
                       Location &amp; timezone
                     </label>
-                    <input
-                      id="candidate-location"
-                      type="text"
-                      value={profileLocation}
-                      onChange={(e) => setProfileLocation(e.target.value)}
-                      className="mt-1 w-full rounded-[6px] border border-slate-200 bg-white px-3 py-2 text-xs text-[#0F172A] focus:border-[#0B7B71] focus:outline-none"
-                    />
+                    <div className="relative mt-1">
+                      <select
+                        id="candidate-location"
+                        value={profileLocation}
+                        onChange={(e) => {
+                          const nextLocation = e.target.value;
+                          setProfileLocation(nextLocation);
+                          persistProfileState(
+                            profileName,
+                            profileEmail,
+                            profileTrack,
+                            selectedTracks,
+                            nextLocation,
+                          );
+                        }}
+                        className="w-full appearance-none rounded-[6px] border border-slate-200 bg-white py-2 pr-8 pl-3 text-xs text-[#0F172A] focus:border-[#0B7B71] focus:outline-none"
+                      >
+                        {LOCATION_TIMEZONE_OPTIONS.map((option) => (
+                          <option key={option} value={option}>
+                            {option}
+                          </option>
+                        ))}
+                      </select>
+                      <ChevronDown className="pointer-events-none absolute top-1/2 right-2.5 h-3.5 w-3.5 -translate-y-1/2 text-slate-500" />
+                    </div>
                   </div>
 
-                  <div className="flex items-center justify-end gap-2 pt-2">
-                    <button
-                      type="submit"
-                      className="inline-flex items-center gap-1.5 rounded-[6px] bg-[#0B7B71] px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-[#09645C]"
-                    >
-                      <X className="sr-only" />
-                      <span>Save preference</span>
-                    </button>
-                  </div>
-                </form>
+                  {hasStartedAssessment && !isActiveSprintSubmitted && (
+                    <div className="pt-1">
+                      <button
+                        type="button"
+                        onClick={handleCompleteSprintSubmission}
+                        className="w-full rounded-[6px] border border-slate-200 bg-[#F8FAFC] px-3 py-1.5 text-[11px] font-semibold text-slate-700 hover:bg-slate-100"
+                      >
+                        Mark current sprint as submitted
+                      </button>
+                    </div>
+                  )}
+                </div>
               </div>
             </div>
           )}

@@ -12,15 +12,19 @@ import {
 } from 'lucide-react';
 import { useAuthSession } from '../../app/providers';
 import { BrandLogo } from '../../components/BrandLogo';
-import { apiRequest } from '../../config/api';
 import {
   type AuthResponse,
   extractAccessToken,
   extractAuthUser,
+  extractRefreshToken,
+  forgotPassword,
   loginAccount,
   registerAccount,
+  resetAccountPassword,
   setAccessToken,
+  setRefreshToken,
 } from '../../services/authApi';
+import { AuthApiError } from '../../types/auth';
 
 type EmployerAuthMode =
   | 'signup'
@@ -33,9 +37,8 @@ type ExtendedEmployerUser = NonNullable<AuthResponse['user']> & {
   companyName?: string;
   company_name?: string;
   company?: string;
+  industry?: string;
 };
-
-const ACCOUNTS_BASE = '/api/v1/accounts';
 
 const EMPLOYER_HERO_IMAGE_URL =
   'https://images.unsplash.com/photo-1522071820081-009f0129c71c?auto=format&fit=crop&w=1200&q=80';
@@ -58,6 +61,8 @@ export function EmployerAuthPage() {
   const [fullName, setFullName] = useState('');
   const [workEmail, setWorkEmail] = useState('');
   const [companyName, setCompanyName] = useState('');
+  const [industry, setIndustry] = useState('');
+  const [resetCode, setResetCode] = useState('');
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
@@ -74,36 +79,74 @@ export function EmployerAuthPage() {
     setResetEmailSent(false);
     setShowPassword(false);
     setShowConfirmPassword(false);
-  }, [location.pathname]);
+
+    const searchParams = new URLSearchParams(location.search);
+    const queryEmail = searchParams.get('email');
+    const queryCode = searchParams.get('code') || searchParams.get('token');
+    if (queryEmail) {
+      setWorkEmail(queryEmail);
+    }
+    if (queryCode) {
+      setResetCode(queryCode);
+    }
+  }, [location.pathname, location.search]);
+
+  function handleAuthError(err: unknown) {
+    if (err instanceof AuthApiError) {
+      if (err.status === 429 || err.code === 'AUTH_RATE_LIMIT_EXCEEDED') {
+        setErrorBanner(
+          'Too many attempts. Please wait a moment and try again.',
+        );
+        return;
+      }
+      setErrorBanner(err.message);
+      return;
+    }
+
+    setErrorBanner(
+      'Unable to reach the server. Please check your connection and try again.',
+    );
+  }
 
   function persistEmployerSession(
     nameLabel: string,
     orgLabel: string,
+    emailLabel: string,
+    industryLabel?: string,
     token?: string,
+    refresh?: string,
   ) {
-    const cleanName = nameLabel.trim() || 'Hiring Lead';
-    const cleanOrg = orgLabel.trim() || 'Employer Workspace';
+    const cleanEmail = emailLabel.trim().toLowerCase();
+    const cleanName =
+      nameLabel.trim() || (cleanEmail ? cleanEmail.split('@')[0] : '');
+    const cleanOrg = orgLabel.trim();
+    const cleanIndustry = (industryLabel || '').trim();
+
     try {
       if (token) {
         setAccessToken(token);
-        localStorage.setItem('vettedsprint_auth_token', token);
+      }
+      if (refresh) {
+        setRefreshToken(refresh);
       }
       localStorage.setItem(
         'vettedsprint_employer_auth',
         JSON.stringify({
-          workEmail: workEmail.trim() || 'hiring@company.com',
+          workEmail: cleanEmail,
           companyName: cleanOrg,
+          industry: cleanIndustry,
           contactName: cleanName,
           role: 'employer',
-          location: `Hiring Lead · ${cleanOrg}`,
+          ...(cleanOrg ? { location: `${cleanName} · ${cleanOrg}` } : {}),
           rememberMe,
-          ...(token ? { token } : {}),
+          authenticatedAt: new Date().toISOString(),
         }),
       );
     } catch {
       // ignore storage errors
     }
-    loginAs('employer', cleanName);
+
+    loginAs('employer', cleanName || 'Employer');
     navigate('/employer/pool');
   }
 
@@ -111,6 +154,8 @@ export function EmployerAuthPage() {
     res: AuthResponse | undefined,
     fallbackName: string,
     fallbackOrg: string,
+    fallbackEmail: string,
+    fallbackIndustry?: string,
   ) {
     const extractedUser = extractAuthUser(res);
     const rawUser = (res?.data?.user ?? res?.user) as
@@ -130,41 +175,19 @@ export function EmployerAuthPage() {
       rawUser?.company ||
       fallbackOrg;
 
+    const resolvedIndustry = rawUser?.industry || fallbackIndustry || '';
+    const resolvedEmail = extractedUser?.email || fallbackEmail;
     const token = extractAccessToken(res);
+    const refresh = extractRefreshToken(res);
 
-    return { resolvedName, resolvedOrg, token };
-  }
-
-  async function handleGoogleContinue() {
-    if (isSubmitting) return;
-    setErrorBanner(null);
-    setIsSubmitting(true);
-
-    const fallbackName = fullName.trim() || 'Zainab Bello';
-    const fallbackOrg = companyName.trim() || 'KoraPay';
-
-    try {
-      const res = await apiRequest<AuthResponse>(`${ACCOUNTS_BASE}/google`, {
-        method: 'POST',
-        body: JSON.stringify({
-          full_name: fullName.trim() || undefined,
-          fullName: fullName.trim() || undefined,
-          company_name: companyName.trim() || undefined,
-          companyName: companyName.trim() || undefined,
-          role: 'employer',
-        }),
-      });
-      const { resolvedName, resolvedOrg, token } = resolveEmployerFields(
-        res,
-        fallbackName,
-        fallbackOrg,
-      );
-      persistEmployerSession(resolvedName, resolvedOrg, token);
-    } catch {
-      persistEmployerSession(fallbackName, fallbackOrg);
-    } finally {
-      setIsSubmitting(false);
-    }
+    return {
+      resolvedName,
+      resolvedOrg,
+      resolvedIndustry,
+      resolvedEmail,
+      token,
+      refresh,
+    };
   }
 
   async function handleSubmit(e: FormEvent) {
@@ -177,6 +200,7 @@ export function EmployerAuthPage() {
         !fullName.trim() ||
         !workEmail.trim() ||
         !companyName.trim() ||
+        !industry.trim() ||
         !password
       ) {
         setErrorBanner('Please complete all required employer account fields.');
@@ -196,6 +220,7 @@ export function EmployerAuthPage() {
       setIsSubmitting(true);
       const cleanName = fullName.trim();
       const cleanOrg = companyName.trim();
+      const cleanIndustry = industry.trim();
       const cleanEmail = workEmail.trim().toLowerCase();
 
       try {
@@ -205,14 +230,30 @@ export function EmployerAuthPage() {
           password,
         });
 
-        const { resolvedName, resolvedOrg, token } = resolveEmployerFields(
+        const {
+          resolvedName,
+          resolvedOrg,
+          resolvedIndustry,
+          resolvedEmail,
+          token,
+          refresh,
+        } = resolveEmployerFields(
           res,
           cleanName,
           cleanOrg,
+          cleanEmail,
+          cleanIndustry,
         );
-        persistEmployerSession(resolvedName, resolvedOrg, token);
-      } catch {
-        persistEmployerSession(cleanName, cleanOrg);
+        persistEmployerSession(
+          resolvedName,
+          resolvedOrg,
+          resolvedEmail,
+          resolvedIndustry,
+          token,
+          refresh,
+        );
+      } catch (err) {
+        handleAuthError(err);
       } finally {
         setIsSubmitting(false);
       }
@@ -225,28 +266,12 @@ export function EmployerAuthPage() {
         setErrorBanner('Invalid work email or password. Please try again.');
         return;
       }
-      if (password === 'error' || normalizedEmail.includes('invalid')) {
-        setErrorBanner('Invalid work email or password. Please try again.');
-        return;
-      }
 
       setIsSubmitting(true);
       const derivedName =
-        fullName.trim() ||
-        normalizedEmail
-          .split('@')[0]
-          ?.split(/[._-]/)
-          .filter(Boolean)
-          .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
-          .join(' ') ||
-        'Hiring Lead';
-      const derivedCompany =
-        companyName.trim() ||
-        normalizedEmail
-          .split('@')[1]
-          ?.split('.')[0]
-          ?.replace(/^\w/, (c) => c.toUpperCase()) ||
-        'KoraPay';
+        fullName.trim() || normalizedEmail.split('@')[0] || '';
+      const derivedCompany = companyName.trim();
+      const derivedIndustry = industry.trim();
 
       try {
         const res = await loginAccount({
@@ -254,14 +279,30 @@ export function EmployerAuthPage() {
           password,
         });
 
-        const { resolvedName, resolvedOrg, token } = resolveEmployerFields(
+        const {
+          resolvedName,
+          resolvedOrg,
+          resolvedIndustry,
+          resolvedEmail,
+          token,
+          refresh,
+        } = resolveEmployerFields(
           res,
           derivedName,
           derivedCompany,
+          normalizedEmail,
+          derivedIndustry,
         );
-        persistEmployerSession(resolvedName, resolvedOrg, token);
-      } catch {
-        persistEmployerSession(derivedName, derivedCompany);
+        persistEmployerSession(
+          resolvedName,
+          resolvedOrg,
+          resolvedEmail,
+          resolvedIndustry,
+          token,
+          refresh,
+        );
+      } catch (err) {
+        handleAuthError(err);
       } finally {
         setIsSubmitting(false);
       }
@@ -270,26 +311,31 @@ export function EmployerAuthPage() {
 
     if (mode === 'forgot-password') {
       if (!workEmail.trim()) {
-        setErrorBanner('Enter your work email address to receive a reset link.');
+        setErrorBanner('Enter your work email address to receive a reset code.');
         return;
       }
 
       setIsSubmitting(true);
       try {
-        await apiRequest(`${ACCOUNTS_BASE}/forgot-password`, {
-          method: 'POST',
-          body: JSON.stringify({ email: workEmail.trim().toLowerCase() }),
-        });
-      } catch {
-        // Show confirmation state even if endpoint is pending
+        await forgotPassword({ email: workEmail.trim().toLowerCase() });
+        setResetEmailSent(true);
+      } catch (err) {
+        handleAuthError(err);
       } finally {
         setIsSubmitting(false);
-        setResetEmailSent(true);
       }
       return;
     }
 
     if (mode === 'reset-password') {
+      if (!workEmail.trim()) {
+        setErrorBanner('Please enter your work email address.');
+        return;
+      }
+      if (!resetCode.trim()) {
+        setErrorBanner('Please enter the reset code sent to your email.');
+        return;
+      }
       if (!password || password.length < 12) {
         setErrorBanner('New password must be at least 12 characters.');
         return;
@@ -301,20 +347,19 @@ export function EmployerAuthPage() {
 
       setIsSubmitting(true);
       try {
-        await apiRequest(`${ACCOUNTS_BASE}/reset-password`, {
-          method: 'POST',
-          body: JSON.stringify({
-            email: workEmail.trim().toLowerCase() || undefined,
-            password,
-          }),
+        await resetAccountPassword({
+          email: workEmail.trim().toLowerCase(),
+          code: resetCode.trim(),
+          new_password: password,
         });
-      } catch {
-        // Allow flow progression when backend endpoint is unavailable
-      } finally {
-        setIsSubmitting(false);
         setPassword('');
         setConfirmPassword('');
+        setResetCode('');
         navigate('/employer/login');
+      } catch (err) {
+        handleAuthError(err);
+      } finally {
+        setIsSubmitting(false);
       }
     }
   }
@@ -325,7 +370,7 @@ export function EmployerAuthPage() {
       <header className="flex h-14 items-center justify-between border-b border-slate-200/80 bg-white px-6 sm:px-10">
         <BrandLogo to="/" />
         <Link
-          to="/"
+          to="/employers"
           className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-600 transition-colors hover:text-[#0F172A]"
         >
           <ArrowLeft className="h-3.5 w-3.5" />
@@ -390,61 +435,104 @@ export function EmployerAuthPage() {
                   </div>
                 )}
 
-                <form onSubmit={handleSubmit} className="mt-4 space-y-3">
+                <form
+                  onSubmit={handleSubmit}
+                  autoComplete="off"
+                  className="mt-4 space-y-3"
+                >
                   <div>
-                    <label className="block text-[11px] font-semibold text-slate-700">
+                    <label
+                      htmlFor="employer-signup-name"
+                      className="block text-[11px] font-semibold text-slate-700"
+                    >
                       Full name
                     </label>
                     <input
+                      id="employer-signup-name"
                       type="text"
                       required
+                      autoComplete="off"
                       value={fullName}
                       onChange={(e) => setFullName(e.target.value)}
-                      placeholder="Zainab Bello"
+                      placeholder="John Doe"
                       className="mt-1 w-full rounded-lg border border-slate-200 bg-[#F8FAFC] px-3 py-2 text-xs text-[#0F172A] placeholder:text-slate-400 focus:border-[#1F53C4] focus:bg-white focus:outline-none"
                     />
                   </div>
 
                   <div>
-                    <label className="block text-[11px] font-semibold text-slate-700">
+                    <label
+                      htmlFor="employer-signup-email"
+                      className="block text-[11px] font-semibold text-slate-700"
+                    >
                       Work email
                     </label>
                     <div className="relative mt-1">
                       <Mail className="pointer-events-none absolute top-1/2 left-3 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
                       <input
+                        id="employer-signup-email"
                         type="email"
                         required
+                        autoComplete="off"
                         value={workEmail}
                         onChange={(e) => setWorkEmail(e.target.value)}
-                        placeholder="zainab@company.com"
+                        placeholder="johndoe@gmail.com"
                         className="w-full rounded-lg border border-slate-200 bg-[#F8FAFC] py-2 pr-3 pl-9 text-xs text-[#0F172A] placeholder:text-slate-400 focus:border-[#1F53C4] focus:bg-white focus:outline-none"
                       />
                     </div>
                   </div>
 
                   <div>
-                    <label className="block text-[11px] font-semibold text-slate-700">
+                    <label
+                      htmlFor="employer-signup-company"
+                      className="block text-[11px] font-semibold text-slate-700"
+                    >
                       Company name
                     </label>
                     <input
+                      id="employer-signup-company"
                       type="text"
                       required
+                      autoComplete="off"
                       value={companyName}
                       onChange={(e) => setCompanyName(e.target.value)}
-                      placeholder="KoraPay / Remote Startup"
+                      placeholder="Company name"
                       className="mt-1 w-full rounded-lg border border-slate-200 bg-[#F8FAFC] px-3 py-2 text-xs text-[#0F172A] placeholder:text-slate-400 focus:border-[#1F53C4] focus:bg-white focus:outline-none"
                     />
                   </div>
 
                   <div>
-                    <label className="block text-[11px] font-semibold text-slate-700">
+                    <label
+                      htmlFor="employer-signup-industry"
+                      className="block text-[11px] font-semibold text-slate-700"
+                    >
+                      Industry
+                    </label>
+                    <input
+                      id="employer-signup-industry"
+                      type="text"
+                      required
+                      autoComplete="off"
+                      value={industry}
+                      onChange={(e) => setIndustry(e.target.value)}
+                      placeholder="e.g. Fintech, SaaS, EdTech"
+                      className="mt-1 w-full rounded-lg border border-slate-200 bg-[#F8FAFC] px-3 py-2 text-xs text-[#0F172A] placeholder:text-slate-400 focus:border-[#1F53C4] focus:bg-white focus:outline-none"
+                    />
+                  </div>
+
+                  <div>
+                    <label
+                      htmlFor="employer-signup-password"
+                      className="block text-[11px] font-semibold text-slate-700"
+                    >
                       Create password
                     </label>
                     <div className="relative mt-1">
                       <Lock className="pointer-events-none absolute top-1/2 left-3 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
                       <input
+                        id="employer-signup-password"
                         type={showPassword ? 'text' : 'password'}
                         required
+                        autoComplete="new-password"
                         value={password}
                         onChange={(e) => setPassword(e.target.value)}
                         placeholder="At least 12 characters"
@@ -465,6 +553,9 @@ export function EmployerAuthPage() {
                         )}
                       </button>
                     </div>
+                    <p className="mt-1 text-[10px] text-slate-500">
+                      Must be at least 12 characters.
+                    </p>
                   </div>
 
                   <label className="flex cursor-pointer items-center gap-2 pt-0.5 text-[10px] text-slate-600">
@@ -490,24 +581,6 @@ export function EmployerAuthPage() {
                       : 'Create employer account'}
                   </button>
                 </form>
-
-                <div className="my-3 flex items-center gap-2.5 text-[10px] text-slate-400">
-                  <span className="h-px flex-1 bg-slate-200" />
-                  <span>or</span>
-                  <span className="h-px flex-1 bg-slate-200" />
-                </div>
-
-                <button
-                  type="button"
-                  disabled={isSubmitting}
-                  onClick={handleGoogleContinue}
-                  className="flex w-full items-center justify-center gap-2 rounded-lg bg-[#DCECE9] py-2 text-xs font-semibold text-[#0F172A] transition-colors hover:bg-[#CBE3DF] disabled:opacity-60"
-                >
-                  <span className="text-xs font-bold">
-                    <span className="text-[#4285F4]">G</span>
-                  </span>
-                  <span>Sign up with Google</span>
-                </button>
 
                 <div className="mt-4 space-y-1 text-center text-[11px] text-slate-500">
                   <p>
@@ -555,36 +628,50 @@ export function EmployerAuthPage() {
                   </div>
                 )}
 
-                <form onSubmit={handleSubmit} className="mt-4 space-y-3">
+                <form
+                  onSubmit={handleSubmit}
+                  autoComplete="off"
+                  className="mt-4 space-y-3"
+                >
                   <div>
-                    <label className="block text-[11px] font-semibold text-slate-700">
+                    <label
+                      htmlFor="employer-login-email"
+                      className="block text-[11px] font-semibold text-slate-700"
+                    >
                       Work email
                     </label>
                     <div className="relative mt-1">
                       <Mail className="pointer-events-none absolute top-1/2 left-3 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
                       <input
+                        id="employer-login-email"
                         type="email"
                         required
+                        autoComplete="off"
                         value={workEmail}
                         onChange={(e) => setWorkEmail(e.target.value)}
-                        placeholder="zainab@company.com"
+                        placeholder="johndoe@gmail.com"
                         className="w-full rounded-lg border border-slate-200 bg-[#F8FAFC] py-2 pr-3 pl-9 text-xs text-[#0F172A] placeholder:text-slate-400 focus:border-[#1F53C4] focus:bg-white focus:outline-none"
                       />
                     </div>
                   </div>
 
                   <div>
-                    <label className="block text-[11px] font-semibold text-slate-700">
+                    <label
+                      htmlFor="employer-login-password"
+                      className="block text-[11px] font-semibold text-slate-700"
+                    >
                       Password
                     </label>
                     <div className="relative mt-1">
                       <Lock className="pointer-events-none absolute top-1/2 left-3 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
                       <input
+                        id="employer-login-password"
                         type={showPassword ? 'text' : 'password'}
                         required
+                        autoComplete="new-password"
                         value={password}
                         onChange={(e) => setPassword(e.target.value)}
-                        placeholder="Enter your password"
+                        placeholder="At least 12 characters"
                         className="w-full rounded-lg border border-slate-200 bg-[#F8FAFC] py-2 pr-9 pl-9 text-xs text-[#0F172A] placeholder:text-slate-400 focus:border-[#1F53C4] focus:bg-white focus:outline-none"
                       />
                       <button
@@ -602,6 +689,9 @@ export function EmployerAuthPage() {
                         )}
                       </button>
                     </div>
+                    <p className="mt-1 text-[10px] text-slate-500">
+                      At least 12 characters.
+                    </p>
                   </div>
 
                   <div className="flex items-center justify-between text-[11px]">
@@ -630,24 +720,6 @@ export function EmployerAuthPage() {
                     {isSubmitting ? 'Signing in...' : 'Sign in to employer portal'}
                   </button>
                 </form>
-
-                <div className="my-3 flex items-center gap-2.5 text-[10px] text-slate-400">
-                  <span className="h-px flex-1 bg-slate-200" />
-                  <span>or</span>
-                  <span className="h-px flex-1 bg-slate-200" />
-                </div>
-
-                <button
-                  type="button"
-                  disabled={isSubmitting}
-                  onClick={handleGoogleContinue}
-                  className="flex w-full items-center justify-center gap-2 rounded-lg bg-[#DCECE9] py-2 text-xs font-semibold text-[#0F172A] transition-colors hover:bg-[#CBE3DF] disabled:opacity-60"
-                >
-                  <span className="text-xs font-bold">
-                    <span className="text-[#4285F4]">G</span>
-                  </span>
-                  <span>Continue with Google</span>
-                </button>
 
                 <div className="mt-4 space-y-1 text-center text-[11px] text-slate-500">
                   <p>
@@ -681,8 +753,8 @@ export function EmployerAuthPage() {
                   Reset password
                 </h1>
                 <p className="mt-1 text-xs leading-relaxed text-slate-500">
-                  Enter your registered work email and we&apos;ll send a link to
-                  reset your employer password.
+                  Enter your registered work email and we&apos;ll send a reset
+                  code for your employer account.
                 </p>
 
                 {errorBanner && (
@@ -695,19 +767,28 @@ export function EmployerAuthPage() {
                   </div>
                 )}
 
-                <form onSubmit={handleSubmit} className="mt-4 space-y-3.5">
+                <form
+                  onSubmit={handleSubmit}
+                  autoComplete="off"
+                  className="mt-4 space-y-3.5"
+                >
                   <div>
-                    <label className="block text-[11px] font-semibold text-slate-700">
+                    <label
+                      htmlFor="employer-forgot-email"
+                      className="block text-[11px] font-semibold text-slate-700"
+                    >
                       Work email
                     </label>
                     <div className="relative mt-1">
                       <Mail className="pointer-events-none absolute top-1/2 left-3 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
                       <input
+                        id="employer-forgot-email"
                         type="email"
                         required
+                        autoComplete="off"
                         value={workEmail}
                         onChange={(e) => setWorkEmail(e.target.value)}
-                        placeholder="zainab@company.com"
+                        placeholder="johndoe@gmail.com"
                         className="w-full rounded-lg border border-slate-200 bg-[#F8FAFC] py-2 pr-3 pl-9 text-xs text-[#0F172A] placeholder:text-slate-400 focus:border-[#1F53C4] focus:bg-white focus:outline-none"
                       />
                     </div>
@@ -718,7 +799,7 @@ export function EmployerAuthPage() {
                     disabled={isSubmitting}
                     className="w-full rounded-lg bg-[#1F53C4] py-2.5 text-xs font-semibold text-white transition-colors hover:bg-[#1944A3] disabled:opacity-60"
                   >
-                    {isSubmitting ? 'Sending link...' : 'Send reset link'}
+                    {isSubmitting ? 'Sending code...' : 'Send reset code'}
                   </button>
                 </form>
 
@@ -742,27 +823,38 @@ export function EmployerAuthPage() {
                   Check your email
                 </h1>
                 <p className="text-xs leading-relaxed text-slate-500">
-                  We sent a password reset link to{' '}
+                  If eligible, we sent a password reset code to{' '}
                   <span className="font-semibold text-[#0F172A]">
-                    {workEmail || 'your work email'}
+                    {workEmail || 'johndoe@gmail.com'}
                   </span>
-                  . Follow the link to set a new password.
+                  . Enter the code to set a new password.
                 </p>
 
                 <div className="space-y-2 pt-2">
                   <Link
-                    to="/employer/login"
+                    to={`/employer/reset-password${
+                      workEmail.trim()
+                        ? `?email=${encodeURIComponent(workEmail.trim().toLowerCase())}`
+                        : ''
+                    }`}
                     className="block w-full rounded-lg bg-[#1F53C4] py-2.5 text-xs font-semibold text-white hover:bg-[#1944A3]"
                   >
-                    Back to sign in
+                    Enter reset code
                   </Link>
                   <button
                     type="button"
+                    disabled={isSubmitting}
                     onClick={() => setResetEmailSent(false)}
-                    className="w-full py-1 text-[11px] font-semibold text-[#1F53C4] hover:underline"
+                    className="w-full py-1 text-[11px] font-semibold text-[#1F53C4] hover:underline disabled:opacity-60"
                   >
-                    Resend reset link
+                    Resend reset code
                   </button>
+                  <Link
+                    to="/employer/login"
+                    className="block w-full py-1 text-[11px] font-semibold text-slate-600 hover:underline"
+                  >
+                    Back to sign in
+                  </Link>
                 </div>
               </div>
             )}
@@ -776,7 +868,7 @@ export function EmployerAuthPage() {
                   Set new password
                 </h1>
                 <p className="mt-1 text-xs text-slate-500">
-                  Choose a strong password for your employer workspace.
+                  Enter your work email, reset code, and a new password.
                 </p>
 
                 {errorBanner && (
@@ -789,16 +881,66 @@ export function EmployerAuthPage() {
                   </div>
                 )}
 
-                <form onSubmit={handleSubmit} className="mt-4 space-y-3">
+                <form
+                  onSubmit={handleSubmit}
+                  autoComplete="off"
+                  className="mt-4 space-y-3"
+                >
                   <div>
-                    <label className="block text-[11px] font-semibold text-slate-700">
+                    <label
+                      htmlFor="employer-reset-email"
+                      className="block text-[11px] font-semibold text-slate-700"
+                    >
+                      Work email
+                    </label>
+                    <div className="relative mt-1">
+                      <Mail className="pointer-events-none absolute top-1/2 left-3 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+                      <input
+                        id="employer-reset-email"
+                        type="email"
+                        required
+                        autoComplete="off"
+                        value={workEmail}
+                        onChange={(e) => setWorkEmail(e.target.value)}
+                        placeholder="johndoe@gmail.com"
+                        className="w-full rounded-lg border border-slate-200 bg-[#F8FAFC] py-2 pr-3 pl-9 text-xs text-[#0F172A] placeholder:text-slate-400 focus:border-[#1F53C4] focus:bg-white focus:outline-none"
+                      />
+                    </div>
+                  </div>
+
+                  <div>
+                    <label
+                      htmlFor="employer-reset-code"
+                      className="block text-[11px] font-semibold text-slate-700"
+                    >
+                      Reset code
+                    </label>
+                    <input
+                      id="employer-reset-code"
+                      type="text"
+                      required
+                      autoComplete="off"
+                      value={resetCode}
+                      onChange={(e) => setResetCode(e.target.value)}
+                      placeholder="Enter 6-digit reset code"
+                      className="mt-1 w-full rounded-lg border border-slate-200 bg-[#F8FAFC] px-3 py-2 text-xs text-[#0F172A] placeholder:text-slate-400 focus:border-[#1F53C4] focus:bg-white focus:outline-none"
+                    />
+                  </div>
+
+                  <div>
+                    <label
+                      htmlFor="employer-reset-password"
+                      className="block text-[11px] font-semibold text-slate-700"
+                    >
                       New password
                     </label>
                     <div className="relative mt-1">
                       <Lock className="pointer-events-none absolute top-1/2 left-3 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
                       <input
+                        id="employer-reset-password"
                         type={showPassword ? 'text' : 'password'}
                         required
+                        autoComplete="new-password"
                         value={password}
                         onChange={(e) => setPassword(e.target.value)}
                         placeholder="At least 12 characters"
@@ -819,20 +961,28 @@ export function EmployerAuthPage() {
                         )}
                       </button>
                     </div>
+                    <p className="mt-1 text-[10px] text-slate-500">
+                      Must be at least 12 characters.
+                    </p>
                   </div>
 
                   <div>
-                    <label className="block text-[11px] font-semibold text-slate-700">
+                    <label
+                      htmlFor="employer-reset-confirm"
+                      className="block text-[11px] font-semibold text-slate-700"
+                    >
                       Confirm new password
                     </label>
                     <div className="relative mt-1">
                       <Lock className="pointer-events-none absolute top-1/2 left-3 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
                       <input
+                        id="employer-reset-confirm"
                         type={showConfirmPassword ? 'text' : 'password'}
                         required
+                        autoComplete="new-password"
                         value={confirmPassword}
                         onChange={(e) => setConfirmPassword(e.target.value)}
-                        placeholder="Re-enter new password"
+                        placeholder="At least 12 characters"
                         className="w-full rounded-lg border border-slate-200 bg-[#F8FAFC] py-2 pr-9 pl-9 text-xs text-[#0F172A] placeholder:text-slate-400 focus:border-[#1F53C4] focus:bg-white focus:outline-none"
                       />
                       <button
@@ -852,6 +1002,9 @@ export function EmployerAuthPage() {
                         )}
                       </button>
                     </div>
+                    <p className="mt-1 text-[10px] text-slate-500">
+                      Must match your new password (at least 12 characters).
+                    </p>
                   </div>
 
                   <button

@@ -3,12 +3,12 @@ import {
   Briefcase,
   FileCheck2,
   Globe,
-  ShieldCheck,
-  Clock,
   Timer,
   UserPlus,
 } from 'lucide-react';
 import { BrandLogo } from '../../components/BrandLogo';
+
+const CANDIDATE_HERO_IMAGE = '/Sprintdashboardpreview.jpg';
 
 const CANDIDATE_STEPS = [
   {
@@ -138,7 +138,7 @@ export function LandingPage() {
       <section className="mx-auto grid max-w-6xl grid-cols-1 items-center gap-10 px-6 py-16 lg:grid-cols-12 lg:py-20">
         <div className="lg:col-span-6">
           <h1 className="text-3xl font-extrabold tracking-tight text-[#0F172A] sm:text-4xl lg:text-[42px] lg:leading-[1.12]">
-            Prove your craft in five days, not a two-page CV.
+            Prove your craft in 3–7 days, not a two-page CV.
           </h1>
           <p className="mt-4 max-w-md text-xs leading-relaxed text-slate-600 sm:text-sm">
             Complete short, real-world work simulations built for emerging-market
@@ -164,7 +164,7 @@ export function LandingPage() {
 
           <div className="mt-8 grid max-w-md grid-cols-3 gap-4 border-t border-slate-200/80 pt-5 text-xs">
             <div>
-              <p className="font-bold text-[#0B7B71]">30 mins – 3 days</p>
+              <p className="font-bold text-[#0B7B71]">3–7 days</p>
               <p className="mt-0.5 text-[11px] text-slate-500">Sprint window</p>
             </div>
             <div>
@@ -178,138 +178,14 @@ export function LandingPage() {
           </div>
         </div>
 
-        {/* Right Hero Dossier Card */}
+        {/* Right Hero Dashboard Preview */}
         <div className="lg:col-span-6">
-          <div className="rounded-2xl border border-slate-200/80 bg-[#F4F8F7] p-5 shadow-md">
-            <div className="relative mr-6 rounded-xl border border-[#2C4A47] bg-white/80 p-4">
-              <div className="flex items-start justify-between gap-2">
-                <div>
-                  <p className="text-[10px] font-semibold uppercase tracking-wider text-slate-500">
-                    PRODUCT DESIGN SPRINT:
-                  </p>
-                  <h2 className="mt-0.5 text-base font-bold text-[#0F172A]">
-                    FinTech Dashboard
-                  </h2>
-                </div>
-                <span className="rounded-full bg-[#DCE6EC] px-3 py-1 text-[11px] font-medium text-slate-700">
-                  5-Day Sprint
-                </span>
-              </div>
-
-              <div className="mt-3 border-t border-slate-200/80 pt-3">
-                <p className="flex items-center gap-1.5 text-[11px] text-slate-500">
-                  <Clock className="h-3.5 w-3.5 text-slate-400" />
-                  Active Countdown:{' '}
-                  <strong className="font-bold text-slate-800">02d : 14h : 32m</strong>
-                </p>
-              </div>
-
-              <div className="mt-2 inline-flex items-center gap-1.5 rounded-md bg-[#0B7B71] px-3.5 py-1.5 text-[10px] font-bold tracking-wide text-white shadow-sm sm:absolute sm:-right-6 sm:bottom-2.5 sm:mt-0">
-                <ShieldCheck className="h-3.5 w-3.5" />
-                INTEGRITY VERIFIED
-              </div>
-            </div>
-
-            <div className="mt-4 grid grid-cols-1 gap-3.5 sm:grid-cols-2">
-              <div className="rounded-xl border border-slate-200/70 bg-white p-4 shadow-2xs">
-                <div className="relative mx-auto flex h-24 w-40 flex-col items-center justify-end">
-                  <svg viewBox="0 0 160 90" className="w-full overflow-visible">
-                    <path
-                      d="M 16 80 A 64 64 0 0 1 144 80"
-                      fill="none"
-                      stroke="#E2E8F0"
-                      strokeWidth="12"
-                      strokeLinecap="round"
-                    />
-                    <path
-                      d="M 16 80 A 64 64 0 0 1 139 58"
-                      fill="none"
-                      stroke="#4338CA"
-                      strokeWidth="12"
-                      strokeLinecap="round"
-                    />
-                  </svg>
-                  <div className="absolute bottom-1 text-center">
-                    <div className="flex items-baseline justify-center gap-1">
-                      <span className="text-2xl font-extrabold text-[#0F172A]">92</span>
-                      <span className="text-[11px] text-slate-400">/ 100</span>
-                    </div>
-                    <p className="text-[10px] text-slate-500">Overall Score</p>
-                  </div>
-                </div>
-
-                <div className="mt-4 space-y-2.5 text-[11px]">
-                  <div>
-                    <div className="flex justify-between text-slate-700">
-                      <span>Problem Solving:</span>
-                      <span className="font-bold text-slate-900">94%</span>
-                    </div>
-                    <div className="mt-1 h-1.5 rounded-full bg-slate-100">
-                      <div className="h-1.5 w-[94%] rounded-full bg-[#4338CA]" />
-                    </div>
-                  </div>
-                  <div>
-                    <div className="flex justify-between text-slate-700">
-                      <span>Execution &amp; UI:</span>
-                      <span className="font-bold text-slate-900">91%</span>
-                    </div>
-                    <div className="mt-1 h-1.5 rounded-full bg-slate-100">
-                      <div className="h-1.5 w-[91%] rounded-full bg-[#4338CA]" />
-                    </div>
-                  </div>
-                  <div>
-                    <div className="flex justify-between text-slate-700">
-                      <span>Rationale:</span>
-                      <span className="font-bold text-slate-900">92%</span>
-                    </div>
-                    <div className="mt-1 h-1.5 rounded-full bg-slate-100">
-                      <div className="h-1.5 w-[92%] rounded-full bg-[#4338CA]" />
-                    </div>
-                  </div>
-                </div>
-              </div>
-
-              <div className="flex flex-col justify-between overflow-hidden rounded-xl border border-slate-200/70 bg-white shadow-2xs">
-                <div className="flex-1 bg-[#DCE3E8] p-3">
-                  <div className="h-full rounded-lg border border-slate-200 bg-white p-2.5 shadow-2xs">
-                    <div className="flex items-center justify-between border-b border-slate-100 pb-1.5">
-                      <span className="h-2 w-12 rounded bg-[#1F53C4]/80" />
-                      <span className="h-2 w-8 rounded bg-[#1F53C4]" />
-                    </div>
-                    <div className="mt-2 grid grid-cols-3 gap-1.5">
-                      <div className="h-6 rounded bg-indigo-50" />
-                      <div className="h-6 rounded bg-teal-50" />
-                      <div className="h-6 rounded bg-amber-50" />
-                    </div>
-                    <div className="mt-2 h-14 rounded bg-gradient-to-t from-indigo-100/70 to-slate-50 p-1.5">
-                      <svg viewBox="0 0 120 35" className="h-full w-full">
-                        <path
-                          d="M0 28 Q 25 12, 45 22 T 90 10 T 120 18"
-                          fill="none"
-                          stroke="#6366F1"
-                          strokeWidth="2"
-                        />
-                      </svg>
-                    </div>
-                  </div>
-                </div>
-
-                <div className="flex items-center gap-2.5 bg-[#E6ECEF] px-3.5 py-2.5">
-                  <div className="grid h-6 w-5 shrink-0 grid-cols-2 gap-0.5">
-                    <span className="rounded-l-full bg-[#F24E1E]" />
-                    <span className="rounded-r-full bg-[#FF7262]" />
-                    <span className="rounded-l-full bg-[#A259FF]" />
-                    <span className="rounded-full bg-[#1ABCFE]" />
-                  </div>
-                  <div>
-                    <p className="text-[10px] text-slate-500">Verified Artifact:</p>
-                    <p className="text-xs font-bold text-[#0F172A]">
-                      Prototype &amp; Rationale
-                    </p>
-                  </div>
-                </div>
-              </div>
-            </div>
+          <div className="overflow-hidden rounded-2xl border border-slate-200/80 bg-white p-2.5 shadow-md">
+            <img
+              src={CANDIDATE_HERO_IMAGE}
+              alt="FinTech Dashboard sprint score and artifact preview"
+              className="w-full rounded-xl object-cover object-center"
+            />
           </div>
         </div>
       </section>
