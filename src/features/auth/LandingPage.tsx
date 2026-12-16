@@ -1,3 +1,4 @@
+import { useState } from 'react';
 import { Link } from 'react-router-dom';
 import {
   Briefcase,
@@ -5,6 +6,8 @@ import {
   Globe,
   Timer,
   UserPlus,
+  Menu,
+  X,
 } from 'lucide-react';
 import { BrandLogo } from '../../components/BrandLogo';
 
@@ -97,11 +100,13 @@ const CANDIDATE_STORIES = [
 ];
 
 export function LandingPage() {
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+
   return (
-    <div className="min-h-screen bg-[#F3F6F4] font-sans text-slate-900">
+    <div className="min-h-screen overflow-x-hidden bg-[#F3F6F4] font-sans text-slate-900">
       {/* Top Navbar */}
-      <header className="sticky top-0 z-20 border-b border-slate-200/80 bg-white">
-        <div className="mx-auto flex max-w-6xl items-center justify-between px-6 py-3.5">
+      <header className="sticky top-0 z-20 border-b border-slate-200/80 bg-white/95 backdrop-blur">
+        <div className="mx-auto flex h-16 max-w-6xl items-center justify-between px-4 sm:px-6">
           <BrandLogo to="/" />
 
           <nav className="hidden items-center gap-7 text-xs font-medium text-slate-600 md:flex">
@@ -116,26 +121,76 @@ export function LandingPage() {
             </Link>
           </nav>
 
-          <div className="flex items-center gap-2.5">
+          <div className="flex items-center gap-2 sm:gap-2.5">
             <Link
               to="/login"
-              className="rounded-md border border-slate-200 bg-white px-3.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+              className="rounded-md border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 sm:px-3.5"
             >
               Sign in
             </Link>
             <Link
               to="/signup"
-              className="inline-flex items-center gap-1.5 rounded-md bg-[#0B7B71] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[#09645C]"
+              className="hidden items-center gap-1.5 rounded-md bg-[#0B7B71] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[#09645C] sm:inline-flex"
             >
               <Timer className="h-3.5 w-3.5" />
               <span>Start a sprint</span>
             </Link>
+            <button
+              type="button"
+              onClick={() => setMobileMenuOpen((prev) => !prev)}
+              aria-label="Toggle navigation menu"
+              aria-expanded={mobileMenuOpen}
+              className="inline-flex items-center justify-center rounded-md border border-slate-200 p-1.5 text-slate-700 hover:bg-slate-50 md:hidden"
+            >
+              {mobileMenuOpen ? (
+                <X className="h-4 w-4" />
+              ) : (
+                <Menu className="h-4 w-4" />
+              )}
+            </button>
           </div>
         </div>
+
+        {/* Mobile Navigation Drawer */}
+        {mobileMenuOpen && (
+          <div className="border-t border-slate-200/80 bg-white px-4 py-4 md:hidden">
+            <nav className="flex flex-col space-y-2.5 text-xs font-medium text-slate-700">
+              <a
+                href="#how-it-works"
+                onClick={() => setMobileMenuOpen(false)}
+                className="rounded-md py-1.5 hover:text-slate-900"
+              >
+                How sprints work
+              </a>
+              <a
+                href="#reviews"
+                onClick={() => setMobileMenuOpen(false)}
+                className="rounded-md py-1.5 hover:text-slate-900"
+              >
+                Reviews
+              </a>
+              <Link
+                to="/employers"
+                onClick={() => setMobileMenuOpen(false)}
+                className="rounded-md py-1.5 hover:text-slate-900"
+              >
+                For Employers
+              </Link>
+              <Link
+                to="/signup"
+                onClick={() => setMobileMenuOpen(false)}
+                className="mt-1 inline-flex w-full items-center justify-center gap-1.5 rounded-md bg-[#0B7B71] px-4 py-2.5 text-xs font-semibold text-white hover:bg-[#09645C]"
+              >
+                <Timer className="h-3.5 w-3.5" />
+                <span>Start a sprint</span>
+              </Link>
+            </nav>
+          </div>
+        )}
       </header>
 
       {/* Hero Section */}
-      <section className="mx-auto grid max-w-6xl grid-cols-1 items-center gap-10 px-6 py-16 lg:grid-cols-12 lg:py-20">
+      <section className="mx-auto grid max-w-6xl grid-cols-1 items-center gap-8 px-4 py-10 sm:gap-10 sm:px-6 sm:py-16 lg:grid-cols-12 lg:py-20">
         <div className="lg:col-span-6">
           <h1 className="text-3xl font-extrabold tracking-tight text-[#0F172A] sm:text-4xl lg:text-[42px] lg:leading-[1.12]">
             Prove your craft in 3–7 days, not a two-page CV.
@@ -146,23 +201,23 @@ export function LandingPage() {
             remote-first global employers.
           </p>
 
-          <div className="mt-6 flex flex-wrap items-center gap-3">
+          <div className="mt-6 flex flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-center">
             <Link
               to="/signup"
-              className="inline-flex items-center gap-2 rounded-md bg-[#0B7B71] px-5 py-2.5 text-xs font-semibold text-white hover:bg-[#09645C]"
+              className="inline-flex w-full items-center justify-center gap-2 rounded-md bg-[#0B7B71] px-5 py-2.5 text-xs font-semibold text-white hover:bg-[#09645C] sm:w-auto"
             >
               <Timer className="h-3.5 w-3.5" />
               <span>Start a Sprint</span>
             </Link>
             <Link
               to="/login"
-              className="inline-flex items-center rounded-md border border-slate-300 bg-white px-5 py-2.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+              className="inline-flex w-full items-center justify-center rounded-md border border-slate-300 bg-white px-5 py-2.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 sm:w-auto"
             >
               Browse open roles
             </Link>
           </div>
 
-          <div className="mt-8 grid max-w-md grid-cols-3 gap-4 border-t border-slate-200/80 pt-5 text-xs">
+          <div className="mt-8 grid max-w-md grid-cols-3 gap-3 border-t border-slate-200/80 pt-5 text-xs sm:gap-4">
             <div>
               <p className="font-bold text-[#0B7B71]">3–7 days</p>
               <p className="mt-0.5 text-[11px] text-slate-500">Sprint window</p>
@@ -191,8 +246,8 @@ export function LandingPage() {
       </section>
 
       {/* 3-Step Workflow Section */}
-      <section id="how-it-works" className="border-y border-slate-200/70 bg-[#EEF4F0] py-16">
-        <div className="mx-auto max-w-6xl px-6">
+      <section id="how-it-works" className="border-y border-slate-200/70 bg-[#EEF4F0] py-12 sm:py-16">
+        <div className="mx-auto max-w-6xl px-4 sm:px-6">
           <div className="max-w-lg">
             <h2 className="text-2xl font-bold text-slate-900">
               From zero prior experience to verified proof.
@@ -228,8 +283,8 @@ export function LandingPage() {
       </section>
 
       {/* High-Demand Tracks Grid */}
-      <section className="bg-white py-16">
-        <div className="mx-auto max-w-6xl px-6">
+      <section className="bg-white py-12 sm:py-16">
+        <div className="mx-auto max-w-6xl px-4 sm:px-6">
           <div className="text-center">
             <h2 className="text-2xl font-bold text-slate-900">High-demand tracks</h2>
             <p className="mx-auto mt-1.5 max-w-md text-xs text-slate-500">
@@ -238,7 +293,7 @@ export function LandingPage() {
             </p>
           </div>
 
-          <div className="mt-9 grid grid-cols-1 gap-5 sm:grid-cols-2 lg:grid-cols-4">
+          <div className="mt-8 grid grid-cols-1 gap-5 sm:mt-9 sm:grid-cols-2 lg:grid-cols-4">
             {HIGH_DEMAND_TRACKS.map((track) => (
               <div
                 key={track.title}
@@ -266,7 +321,7 @@ export function LandingPage() {
           <div className="mt-8 text-center">
             <Link
               to="/signup"
-              className="inline-flex items-center rounded-md bg-[#0B7B71] px-5 py-2.5 text-xs font-semibold text-white hover:bg-[#09645C]"
+              className="inline-flex w-full items-center justify-center rounded-md bg-[#0B7B71] px-5 py-2.5 text-xs font-semibold text-white hover:bg-[#09645C] sm:w-auto"
             >
               View all open roles
             </Link>
@@ -275,8 +330,8 @@ export function LandingPage() {
       </section>
 
       {/* Stories from Vetted Candidates */}
-      <section id="reviews" className="border-t border-slate-200/70 bg-[#EEF4F0] py-16">
-        <div className="mx-auto max-w-6xl px-6">
+      <section id="reviews" className="border-t border-slate-200/70 bg-[#EEF4F0] py-12 sm:py-16">
+        <div className="mx-auto max-w-6xl px-4 sm:px-6">
           <div className="text-center">
             <h2 className="text-2xl font-bold text-slate-900">
               Stories from vetted candidates
@@ -287,7 +342,7 @@ export function LandingPage() {
             </p>
           </div>
 
-          <div className="mt-9 grid grid-cols-1 gap-5 md:grid-cols-3">
+          <div className="mt-8 grid grid-cols-1 gap-5 sm:mt-9 md:grid-cols-3">
             {CANDIDATE_STORIES.map((story) => (
               <div
                 key={story.name}
@@ -312,8 +367,8 @@ export function LandingPage() {
       </section>
 
       {/* Bottom Teal CTA Banner */}
-      <section className="bg-[#0B7B71] py-12 text-white">
-        <div className="mx-auto flex max-w-6xl flex-col items-start justify-between gap-6 px-6 md:flex-row md:items-center">
+      <section className="bg-[#0B7B71] py-10 text-white sm:py-12">
+        <div className="mx-auto flex max-w-6xl flex-col items-start justify-between gap-6 px-4 sm:px-6 md:flex-row md:items-center">
           <div>
             <h2 className="text-xl font-bold">Ready to show what you can ship?</h2>
             <p className="mt-1 text-xs text-teal-100">
@@ -323,7 +378,7 @@ export function LandingPage() {
           </div>
           <Link
             to="/signup"
-            className="inline-flex items-center gap-2 rounded-full bg-white px-5 py-2.5 text-xs font-semibold text-[#0B7B71] hover:bg-teal-50"
+            className="inline-flex w-full items-center justify-center gap-2 rounded-full bg-white px-5 py-2.5 text-xs font-semibold text-[#0B7B71] hover:bg-teal-50 sm:w-auto"
           >
             <UserPlus className="h-3.5 w-3.5" />
             <span>Create candidate account</span>
@@ -333,7 +388,7 @@ export function LandingPage() {
 
       {/* Footer */}
       <footer className="bg-white pt-12 pb-8 text-xs text-slate-500">
-        <div className="mx-auto grid max-w-6xl grid-cols-1 gap-8 px-6 sm:grid-cols-2 lg:grid-cols-4">
+        <div className="mx-auto grid max-w-6xl grid-cols-1 gap-8 px-4 sm:grid-cols-2 sm:px-6 lg:grid-cols-4">
           <div>
             <BrandLogo to="/" />
             <p className="mt-3 max-w-xs text-[11px] leading-relaxed text-slate-500">
@@ -406,7 +461,7 @@ export function LandingPage() {
           </div>
         </div>
 
-        <div className="mx-auto mt-10 max-w-6xl border-t border-slate-200 px-6 pt-6 text-center text-[11px] text-[#1F53C4]">
+        <div className="mx-auto mt-10 max-w-6xl border-t border-slate-200 px-4 pt-6 text-center text-[11px] text-[#1F53C4] sm:px-6">
           © 2026 VettedSprint. All Rights Reserved.
         </div>
       </footer>

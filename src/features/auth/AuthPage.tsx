@@ -457,44 +457,43 @@ export function AuthPage() {
     }
   }
 
-  const isSignUpScreen = activeScreen === 'signup' || activeScreen === 'verify-email';
+  const isSignUpScreen =
+    activeScreen === 'signup' || activeScreen === 'verify-email';
   const isCheckEmailScreen = activeScreen === 'check-email';
 
   return (
-    <div className="min-h-screen bg-[#F4F8F7] text-[#0F172A]">
+    <div className="min-h-screen overflow-x-hidden bg-[#F4F8F7] text-[#0F172A]">
       {/* Top Navbar */}
       <header className="border-b border-slate-200/70 bg-white">
-        <div className="mx-auto flex max-w-6xl items-center justify-between px-6 py-3.5">
-          <>
-            <BrandLogo to="/" />
+        <div className="mx-auto flex max-w-6xl items-center justify-between px-4 py-3.5 sm:px-6">
+          <BrandLogo to="/" />
 
-            {isCheckEmailScreen || activeScreen === 'forgot' ? (
-              <button
-                type="button"
-                onClick={() => switchScreen('signin', '/login')}
-                className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-700 hover:text-slate-900"
-              >
-                <ArrowLeft className="h-3.5 w-3.5" />
-                Back to Sign in
-              </button>
-            ) : (
-              <Link
-                to="/"
-                className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-700 hover:text-slate-900"
-              >
-                <ArrowLeft className="h-3.5 w-3.5" />
-                Back to overview
-              </Link>
-            )}
-          </>
+          {isCheckEmailScreen || activeScreen === 'forgot' ? (
+            <button
+              type="button"
+              onClick={() => switchScreen('signin', '/login')}
+              className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-700 hover:text-slate-900"
+            >
+              <ArrowLeft className="h-3.5 w-3.5" />
+              Back to Sign in
+            </button>
+          ) : (
+            <Link
+              to="/"
+              className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-700 hover:text-slate-900"
+            >
+              <ArrowLeft className="h-3.5 w-3.5" />
+              Back to overview
+            </Link>
+          )}
         </div>
       </header>
 
       {/* Main Centered Split Layout */}
-      <main className="mx-auto flex min-h-[calc(100vh-57px)] max-w-5xl items-center justify-center px-6 py-10">
+      <main className="mx-auto flex min-h-[calc(100vh-57px)] max-w-5xl items-center justify-center px-4 py-8 sm:px-6 sm:py-10">
         <div className="grid w-full grid-cols-1 items-center gap-8 lg:grid-cols-12">
-          {/* Left Photo Card with Floating Bottom Pill */}
-          <div className="lg:col-span-6">
+          {/* Left Photo Card with Floating Bottom Pill (Hidden on Mobile) */}
+          <div className="hidden lg:col-span-6 lg:block">
             <div className="relative overflow-hidden rounded-2xl bg-slate-200 shadow-sm">
               {isSignUpScreen ? (
                 <>
@@ -556,7 +555,7 @@ export function AuthPage() {
           <div className="lg:col-span-6">
             {/* SCREEN 1: SIGN IN */}
             {activeScreen === 'signin' && (
-              <div className="rounded-2xl border border-slate-200/80 bg-white p-7 shadow-xs sm:p-8">
+              <div className="rounded-2xl border border-slate-200/80 bg-white p-6 shadow-xs sm:p-8">
                 {error ? (
                   <div className="mb-5 flex items-center gap-2 rounded-lg border border-red-300 bg-red-50/70 px-3.5 py-2.5 text-xs text-[#0F172A]">
                     <AlertCircle className="h-4 w-4 shrink-0 text-red-600" />
@@ -706,7 +705,7 @@ export function AuthPage() {
 
             {/* SCREEN 2: CREATE ACCOUNT (SIGN UP — SINGLE TRACK) */}
             {activeScreen === 'signup' && (
-              <div className="rounded-2xl border border-slate-200/80 bg-white p-7 shadow-xs sm:p-8">
+              <div className="rounded-2xl border border-slate-200/80 bg-white p-6 shadow-xs sm:p-8">
                 <span className="inline-block rounded-full bg-[#0B7B71] px-3 py-1 text-[10px] font-semibold text-white">
                   Candidate portal
                 </span>
@@ -888,7 +887,7 @@ export function AuthPage() {
 
             {/* SCREEN 2B: VERIFY EMAIL OTP */}
             {activeScreen === 'verify-email' && (
-              <div className="rounded-2xl border border-slate-200/80 bg-white p-7 shadow-xs sm:p-8">
+              <div className="rounded-2xl border border-slate-200/80 bg-white p-6 shadow-xs sm:p-8">
                 <div className="inline-flex items-center gap-1.5 rounded-full bg-[#E6F4F2] px-3 py-1 text-[10px] font-semibold text-[#0B7B71]">
                   <ShieldCheck className="h-3.5 w-3.5" />
                   Email verification
@@ -1029,7 +1028,7 @@ export function AuthPage() {
 
             {/* SCREEN 3: FORGOT PASSWORD (ENTER EMAIL) */}
             {activeScreen === 'forgot' && (
-              <div className="rounded-2xl border border-slate-200/80 bg-white p-8 shadow-xs sm:p-10">
+              <div className="rounded-2xl border border-slate-200/80 bg-white p-6 shadow-xs sm:p-10">
                 <h1 className="text-xl font-bold text-[#0F172A]">Reset your password</h1>
                 <p className="mt-1.5 text-xs leading-relaxed text-slate-500">
                   Enter the email address associated with your VettedSprint account and
@@ -1081,7 +1080,7 @@ export function AuthPage() {
 
             {/* SCREEN 4: CHECK YOUR EMAIL */}
             {activeScreen === 'check-email' && (
-              <div className="rounded-2xl border border-slate-200/80 bg-white px-8 py-12 text-center shadow-xs sm:p-10">
+              <div className="rounded-2xl border border-slate-200/80 bg-white px-6 py-10 text-center shadow-xs sm:p-10">
                 <h1 className="text-xl font-bold text-[#0F172A]">Check your email</h1>
                 <p className="mx-auto mt-2 max-w-xs text-xs leading-relaxed text-slate-500">
                   Check your inbox—if eligible, we sent a password reset code to{' '}
@@ -1126,7 +1125,7 @@ export function AuthPage() {
 
             {/* SCREEN 5: SET A NEW PASSWORD */}
             {activeScreen === 'reset' && (
-              <div className="rounded-2xl border border-slate-200/80 bg-white p-8 shadow-xs sm:p-10">
+              <div className="rounded-2xl border border-slate-200/80 bg-white p-6 shadow-xs sm:p-10">
                 <h1 className="text-xl font-bold text-[#0F172A]">Set a new password</h1>
 
                 {error && (

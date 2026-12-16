@@ -19,7 +19,7 @@ import { useAuthSession } from './providers';
 import type { UserRole } from '../types/sprint';
 import { LandingPage } from '../features/auth/LandingPage';
 import { AuthPage } from '../features/auth/AuthPage';
-import { EmployerAuthPage } from '../features/employer/EmployerAuthPage';
+import EmployerAuthPage from '../features/employer/EmployerAuthPage';
 import { EmployerDashboard } from '../features/employer/pages/EmployerDashboard';
 import { CandidateDashboard } from '../features/candidate/pages/CandidateDashboard';
 import { SprintWorkspacePage } from '../features/candidate/pages/SprintWorkspacePage';

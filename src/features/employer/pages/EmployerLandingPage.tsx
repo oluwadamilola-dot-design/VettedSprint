@@ -1,3 +1,4 @@
+import { useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import {
   ShieldCheck,
@@ -6,6 +7,8 @@ import {
   Scale,
   ArrowRight,
   Sparkles,
+  Menu,
+  X,
 } from 'lucide-react';
 import { BrandLogo } from '../../../components/BrandLogo';
 
@@ -54,7 +57,7 @@ const TESTIMONIALS = [
   },
   {
     quote:
-      '"Seeing how a candidate structures a sprint diagnostic before the first call is infinitely more reliable than a resume bullet point."',
+      '"Seeing how a candidate structures a 4-day funnel diagnostic before the first call is infinitely more reliable than a resume bullet point."',
     author: 'Nadia Mansour',
     role: 'Head of Data · Paypoint Africa',
   },
@@ -62,13 +65,18 @@ const TESTIMONIALS = [
 
 export function EmployerLandingPage() {
   const navigate = useNavigate();
-  const goToEmployerAuth = () => navigate(EMPLOYER_AUTH_PATH);
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+
+  const goToEmployerAuth = () => {
+    setMobileMenuOpen(false);
+    navigate(EMPLOYER_AUTH_PATH);
+  };
 
   return (
-    <div className="min-h-screen bg-white text-[#0F172A]">
+    <div className="min-h-screen overflow-x-hidden bg-white text-[#0F172A]">
       {/* Top Navigation */}
       <header className="sticky top-0 z-30 border-b border-slate-200/80 bg-white/95 backdrop-blur">
-        <div className="mx-auto flex h-16 max-w-6xl items-center justify-between px-6">
+        <div className="mx-auto flex h-16 max-w-6xl items-center justify-between px-4 sm:px-6">
           <BrandLogo to="/" />
 
           <nav className="hidden items-center gap-6 text-xs font-medium text-slate-600 md:flex">
@@ -83,29 +91,79 @@ export function EmployerLandingPage() {
             </Link>
           </nav>
 
-          <div className="flex items-center gap-2.5">
+          <div className="flex items-center gap-2 sm:gap-2.5">
             <Link
               to="/employer/login"
-              className="rounded-lg border border-slate-200 px-3.5 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+              className="rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 sm:px-3.5"
             >
               Sign in
             </Link>
             <button
               type="button"
               onClick={goToEmployerAuth}
-              className="rounded-lg bg-[#1F53C4] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[#1944A3]"
+              className="hidden rounded-lg bg-[#1F53C4] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[#1944A3] sm:inline-flex"
             >
               Post a role
             </button>
+            <button
+              type="button"
+              onClick={() => setMobileMenuOpen((prev) => !prev)}
+              aria-label="Toggle navigation menu"
+              aria-expanded={mobileMenuOpen}
+              className="inline-flex items-center justify-center rounded-lg border border-slate-200 p-1.5 text-slate-700 hover:bg-slate-50 md:hidden"
+            >
+              {mobileMenuOpen ? (
+                <X className="h-4 w-4" />
+              ) : (
+                <Menu className="h-4 w-4" />
+              )}
+            </button>
           </div>
         </div>
+
+        {/* Mobile Navigation Drawer */}
+        {mobileMenuOpen && (
+          <div className="border-t border-slate-200/80 bg-white px-4 py-4 md:hidden">
+            <nav className="flex flex-col space-y-2.5 text-xs font-medium text-slate-700">
+              <a
+                href="#workflow"
+                onClick={() => setMobileMenuOpen(false)}
+                className="rounded-md py-1.5 hover:text-[#0F172A]"
+              >
+                Vetted workflow
+              </a>
+              <a
+                href="#integrity"
+                onClick={() => setMobileMenuOpen(false)}
+                className="rounded-md py-1.5 hover:text-[#0F172A]"
+              >
+                Anti-malpractice
+              </a>
+              <Link
+                to="/"
+                onClick={() => setMobileMenuOpen(false)}
+                className="rounded-md py-1.5 hover:text-[#0F172A]"
+              >
+                For Candidate
+              </Link>
+              <button
+                type="button"
+                onClick={goToEmployerAuth}
+                className="mt-1 inline-flex w-full items-center justify-center gap-1.5 rounded-lg bg-[#1F53C4] px-4 py-2.5 text-xs font-semibold text-white hover:bg-[#1944A3]"
+              >
+                <span>Post a role</span>
+                <ArrowRight className="h-3.5 w-3.5" />
+              </button>
+            </nav>
+          </div>
+        )}
       </header>
 
       {/* Hero Section */}
-      <section className="border-b border-slate-200/70 bg-[#F4F8F7] py-14">
-        <div className="mx-auto grid max-w-6xl grid-cols-1 items-center gap-10 px-6 lg:grid-cols-12">
+      <section className="border-b border-slate-200/70 bg-[#F4F8F7] py-10 sm:py-14">
+        <div className="mx-auto grid max-w-6xl grid-cols-1 items-center gap-8 px-4 sm:gap-10 sm:px-6 lg:grid-cols-12">
           <div className="space-y-5 lg:col-span-6">
-            <h1 className="text-4xl leading-[1.12] font-bold tracking-tight text-[#0F172A] sm:text-[42px]">
+            <h1 className="text-3xl leading-[1.12] font-bold tracking-tight text-[#0F172A] sm:text-[42px]">
               Hire emerging talent on shipped work, not guesswork.
             </h1>
             <p className="max-w-xl text-sm leading-relaxed text-slate-600">
@@ -114,24 +172,25 @@ export function EmployerLandingPage() {
               integrity-checked candidate dossiers.
             </p>
 
-            <div className="flex flex-wrap items-center gap-3 pt-1">
+            <div className="flex flex-col gap-3 pt-1 sm:flex-row sm:flex-wrap sm:items-center">
               <button
                 type="button"
                 onClick={goToEmployerAuth}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-[#1F53C4] px-4 py-2.5 text-xs font-semibold text-white hover:bg-[#1944A3]"
+                className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg bg-[#1F53C4] px-4 py-2.5 text-xs font-semibold text-white hover:bg-[#1944A3] sm:w-auto"
               >
                 <span>Post a role</span>
                 <ArrowRight className="h-3.5 w-3.5" />
               </button>
-              <Link
-                to="/employer/pool"
-                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-4 py-2.5 text-xs font-semibold text-[#0F172A] hover:bg-slate-50"
+              <button
+                type="button"
+                onClick={goToEmployerAuth}
+                className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg border border-slate-300 bg-white px-4 py-2.5 text-xs font-semibold text-[#0F172A] hover:bg-slate-50 sm:w-auto"
               >
                 <span>Explore vetted pool</span>
-              </Link>
+              </button>
             </div>
 
-            <div className="grid grid-cols-3 gap-4 border-t border-slate-200/80 pt-5">
+            <div className="grid grid-cols-3 gap-3 border-t border-slate-200/80 pt-5 sm:gap-4">
               <div>
                 <p className="text-sm font-bold text-[#0F172A]">65% faster</p>
                 <p className="text-[11px] text-slate-600">Interview shortlisting</p>
@@ -147,13 +206,13 @@ export function EmployerLandingPage() {
             </div>
           </div>
 
-          {/* Right Hero Image */}
+          {/* Right Hero Visual */}
           <div className="lg:col-span-6">
             <div className="overflow-hidden rounded-2xl border border-slate-200/90 bg-white p-2.5 shadow-sm">
               <img
                 src={EMPLOYER_HERO_IMAGE}
                 alt="Employer hiring team reviewing vetted sprint dossiers"
-                className="h-64 w-full rounded-xl object-cover object-center sm:h-80"
+                className="h-60 w-full rounded-xl object-cover object-center sm:h-80"
               />
             </div>
           </div>
@@ -161,8 +220,8 @@ export function EmployerLandingPage() {
       </section>
 
       {/* Workflow Section */}
-      <section id="workflow" className="py-16">
-        <div className="mx-auto grid max-w-6xl grid-cols-1 items-center gap-10 px-6 lg:grid-cols-12">
+      <section id="workflow" className="py-12 sm:py-16">
+        <div className="mx-auto grid max-w-6xl grid-cols-1 items-center gap-8 px-4 sm:gap-10 sm:px-6 lg:grid-cols-12">
           <div className="space-y-4 lg:col-span-5">
             <h2 className="text-2xl font-bold tracking-tight text-[#0F172A]">
               Screen on real deliverables before the first call.
@@ -196,7 +255,7 @@ export function EmployerLandingPage() {
           </div>
 
           <div className="lg:col-span-7">
-            <div className="rounded-2xl border border-slate-200 bg-white p-6 shadow-2xs">
+            <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-2xs sm:p-6">
               <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-4">
                 <div>
                   <span className="text-[10px] font-semibold tracking-wider text-slate-500 uppercase">
@@ -228,17 +287,17 @@ export function EmployerLandingPage() {
                 ))}
               </div>
 
-              <div className="mt-5 flex flex-wrap items-center justify-between gap-3 border-t border-slate-100 pt-4">
+              <div className="mt-5 flex flex-col items-start justify-between gap-3 border-t border-slate-100 pt-4 sm:flex-row sm:items-center">
                 <p className="text-xs text-slate-600">
                   <span className="font-semibold text-[#0F172A]">
                     Kwame Mensah
                   </span>{' '}
-                  · Accra, GH · 3–7 day sprint
+                  · Accra, GH · 28 mins
                 </p>
                 <button
                   type="button"
                   onClick={goToEmployerAuth}
-                  className="rounded-lg bg-[#0B7B71] px-4 py-2 text-xs font-semibold text-white hover:bg-[#09645C]"
+                  className="w-full rounded-lg bg-[#0B7B71] px-4 py-2 text-xs font-semibold text-white hover:bg-[#09645C] sm:w-auto"
                 >
                   Open candidate dossier
                 </button>
@@ -249,8 +308,8 @@ export function EmployerLandingPage() {
       </section>
 
       {/* Assessment Integrity Section */}
-      <section id="integrity" className="bg-[#F4F8F7] py-16">
-        <div className="mx-auto max-w-6xl px-6">
+      <section id="integrity" className="bg-[#F4F8F7] py-12 sm:py-16">
+        <div className="mx-auto max-w-6xl px-4 sm:px-6">
           <div className="mx-auto max-w-xl text-center">
             <h2 className="text-2xl font-bold tracking-tight text-[#0F172A]">
               Built-in assessment integrity
@@ -261,7 +320,7 @@ export function EmployerLandingPage() {
             </p>
           </div>
 
-          <div className="mt-10 grid grid-cols-1 gap-5 md:grid-cols-3">
+          <div className="mt-8 grid grid-cols-1 gap-5 sm:mt-10 md:grid-cols-3">
             {INTEGRITY_PILLARS.map((pillar) => {
               const Icon = pillar.icon;
               return (
@@ -286,8 +345,8 @@ export function EmployerLandingPage() {
       </section>
 
       {/* Testimonials Section */}
-      <section className="bg-white py-16">
-        <div className="mx-auto max-w-6xl px-6">
+      <section className="bg-white py-12 sm:py-16">
+        <div className="mx-auto max-w-6xl px-4 sm:px-6">
           <div className="mx-auto max-w-xl text-center">
             <h2 className="text-2xl font-bold tracking-tight text-[#0F172A]">
               Trusted by remote and onsite hiring teams
@@ -298,7 +357,7 @@ export function EmployerLandingPage() {
             </p>
           </div>
 
-          <div className="mt-10 grid grid-cols-1 gap-5 md:grid-cols-3">
+          <div className="mt-8 grid grid-cols-1 gap-5 sm:mt-10 md:grid-cols-3">
             {TESTIMONIALS.map((item) => (
               <div
                 key={item.author}
@@ -320,10 +379,10 @@ export function EmployerLandingPage() {
       </section>
 
       {/* Bottom CTA Banner */}
-      <section className="bg-[#1F53C4] py-12 text-white">
-        <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-6 px-6">
+      <section className="bg-[#1F53C4] py-10 text-white sm:py-12">
+        <div className="mx-auto flex max-w-6xl flex-col items-start justify-between gap-6 px-4 sm:flex-row sm:flex-wrap sm:items-center sm:px-6">
           <div>
-            <h2 className="text-2xl font-bold tracking-tight">
+            <h2 className="text-xl font-bold tracking-tight sm:text-2xl">
               Cut screening time on your next hire.
             </h2>
             <p className="mt-1 text-xs text-blue-100">
@@ -334,7 +393,7 @@ export function EmployerLandingPage() {
           <button
             type="button"
             onClick={goToEmployerAuth}
-            className="rounded-lg bg-white px-4 py-2.5 text-xs font-semibold text-[#1F53C4] hover:bg-blue-50"
+            className="w-full rounded-lg bg-white px-4 py-2.5 text-xs font-semibold text-[#1F53C4] hover:bg-blue-50 sm:w-auto"
           >
             Post a role
           </button>
@@ -343,7 +402,7 @@ export function EmployerLandingPage() {
 
       {/* Footer */}
       <footer className="border-t border-slate-200 bg-white py-12 text-xs text-slate-600">
-        <div className="mx-auto grid max-w-6xl grid-cols-2 gap-8 px-6 sm:grid-cols-4">
+        <div className="mx-auto grid max-w-6xl grid-cols-1 gap-8 px-4 sm:grid-cols-2 sm:px-6 lg:grid-cols-4">
           <div className="space-y-2">
             <BrandLogo to="/" />
             <p className="text-[11px] leading-relaxed text-slate-500">
@@ -361,12 +420,18 @@ export function EmployerLandingPage() {
                 </Link>
               </li>
               <li>
-                <Link to="/employer/pool" className="hover:text-[#0F172A]">
+                <Link
+                  to={EMPLOYER_AUTH_PATH}
+                  className="hover:text-[#0F172A]"
+                >
                   Employer dashboard
                 </Link>
               </li>
               <li>
-                <Link to={EMPLOYER_AUTH_PATH} className="hover:text-[#0F172A]">
+                <Link
+                  to={EMPLOYER_AUTH_PATH}
+                  className="hover:text-[#0F172A]"
+                >
                   Post a job &amp; sprint
                 </Link>
               </li>
@@ -377,17 +442,17 @@ export function EmployerLandingPage() {
             <p className="font-bold text-[#0F172A]">Candidates</p>
             <ul className="space-y-1.5 text-[11px]">
               <li>
-                <Link to="/signup" className="hover:text-[#0F172A]">
+                <Link to="/candidate/openings" className="hover:text-[#0F172A]">
                   Micro-sprint catalog
                 </Link>
               </li>
               <li>
-                <Link to="/login" className="hover:text-[#0F172A]">
+                <Link to="/candidate/dashboard" className="hover:text-[#0F172A]">
                   Open roles
                 </Link>
               </li>
               <li>
-                <Link to="/login" className="hover:text-[#0F172A]">
+                <Link to="/candidate/profile" className="hover:text-[#0F172A]">
                   Verified profile
                 </Link>
               </li>
@@ -403,7 +468,10 @@ export function EmployerLandingPage() {
                 </Link>
               </li>
               <li>
-                <Link to={EMPLOYER_AUTH_PATH} className="hover:text-[#0F172A]">
+                <Link
+                  to={EMPLOYER_AUTH_PATH}
+                  className="hover:text-[#0F172A]"
+                >
                   Create account
                 </Link>
               </li>
@@ -417,7 +485,7 @@ export function EmployerLandingPage() {
           </div>
         </div>
 
-        <div className="mx-auto mt-10 max-w-6xl border-t border-slate-100 pt-6 text-center text-[11px] text-slate-400">
+        <div className="mx-auto mt-10 max-w-6xl border-t border-slate-100 px-4 pt-6 text-center text-[11px] text-slate-400 sm:px-6">
           © 2026 VettedSprint. All Rights Reserved.
         </div>
       </footer>
