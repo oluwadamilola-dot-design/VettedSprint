@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { useNavigate, useParams } from 'react-router-dom';
+import { useLocation, useNavigate, useParams } from 'react-router-dom';
 import {
   LayoutGrid,
   Briefcase,
@@ -14,8 +14,18 @@ import {
   TrendingUp,
   Sparkles,
   Play,
+  FileCode2,
+  Layers,
 } from 'lucide-react';
 import { BrandLogo } from '../../../components/BrandLogo';
+import {
+  readAllSprintSubmissions,
+  SUBMISSIONS_UPDATED_EVENT,
+  type SprintSubmissionRecord,
+  type SubmittedFileSnapshot,
+  type UxArtboardSnapshot,
+  type UxArtboardStateId,
+} from '../../../utils/sprintSubmissions';
 
 type CandidateNavSection =
   | 'dashboard'
@@ -33,8 +43,16 @@ interface CriterionScore {
   barColor: 'teal' | 'blue';
 }
 
+interface UxCanvasChecks {
+  preserveState: boolean;
+  recoveryCta: boolean;
+  a11yContrast: boolean;
+}
+
 interface FeedbackReportRecord {
   id: string;
+  submissionId: string;
+  sprintId: string;
   dropdownLabel: string;
   overallScore: number;
   badgeText: string;
@@ -48,11 +66,31 @@ interface FeedbackReportRecord {
   submissionDetail: string;
   sessionChecks: string[];
   submittedExplanation: string;
+  files: SubmittedFileSnapshot[];
+  uxChecks: UxCanvasChecks;
+  uxScreens: Array<{
+    id: UxArtboardStateId;
+    label: string;
+    title: string;
+    helper: string;
+    ctaLabel: string;
+    secondaryLabel: string;
+    tone: UxArtboardSnapshot['tone'];
+  }>;
 }
 
-const FEEDBACK_REPORTS: Record<string, FeedbackReportRecord> = {};
+interface ReportLocationState {
+  section?: CandidateNavSection;
+  activeTab?: CandidateNavSection;
+  submission?: SprintSubmissionRecord;
+}
 
-const REPORT_LIST = Object.values(FEEDBACK_REPORTS);
+const UX_STATE_ORDER: UxArtboardStateId[] = [
+  'empty',
+  'uploading',
+  'error',
+  'verified',
+];
 
 const NAV_ITEMS: {
   section: CandidateNavSection;
@@ -68,9 +106,153 @@ const NAV_ITEMS: {
   { section: 'profile', label: 'Profile', to: '/candidate/profile', icon: User },
 ];
 
+function formatDurationMinutes(elapsedSeconds: number): string {
+  const mins = Math.max(1, Math.round((elapsedSeconds || 0) / 60));
+  return `${mins} min`;
+}
+
+function buildReportFromSubmission(
+  record: SprintSubmissionRecord,
+): FeedbackReportRecord {
+  const total = Math.max(1, record.totalDeliverables || 1);
+  const completed = Math.min(
+    total,
+    Math.max(0, record.completedDeliverables || 0),
+  );
+  const overallScore = Math.round((completed / total) * 100);
+  const submittedDate = new Date(record.submittedAt).toLocaleDateString();
+
+  const uxChecks: UxCanvasChecks = {
+    preserveState: Boolean(record.uxCanvas?.checks?.preserveState),
+    recoveryCta: Boolean(record.uxCanvas?.checks?.recoveryCta),
+    a11yContrast: Boolean(record.uxCanvas?.checks?.a11yContrast),
+  };
+
+  const checkedCount = [
+    uxChecks.preserveState,
+    uxChecks.recoveryCta,
+    uxChecks.a11yContrast,
+  ].filter(Boolean).length;
+
+  const uxScreens = record.uxCanvas
+    ? UX_STATE_ORDER.map((id) => record.uxCanvas?.screens?.[id])
+        .filter((screen): screen is UxArtboardSnapshot => Boolean(screen))
+        .filter(
+          (screen) =>
+            screen.title.trim().length > 0 ||
+            screen.helper.trim().length > 0 ||
+            screen.ctaLabel.trim().length > 0,
+        )
+        .map((screen) => ({
+          id: screen.id,
+          label: screen.label,
+          title: screen.title,
+          helper: screen.helper,
+          ctaLabel: screen.ctaLabel,
+          secondaryLabel: screen.secondaryLabel,
+          tone: screen.tone,
+        }))
+    : [];
+
+  const sessionChecks = [
+    `Captured ${record.files.length} file snapshot${record.files.length === 1 ? '' : 's'}`,
+    `Completed ${completed} of ${total} listed deliverables`,
+  ];
+  if (uxScreens.length > 0 || record.uxCanvas) {
+    sessionChecks.push(
+      `Recorded ${uxScreens.length} UX artboard state${uxScreens.length === 1 ? '' : 's'}`,
+    );
+    sessionChecks.push(`UX checks: ${checkedCount}/3 verified`);
+  }
+
+  return {
+    id: record.reportId,
+    submissionId: record.submissionId,
+    sprintId: record.sprintId,
+    dropdownLabel: `${record.roleTitle} (${overallScore}/100)`,
+    overallScore,
+    badgeText:
+      overallScore >= 70 ? 'Platform-verified sprint' : 'Submitted sprint',
+    title: `${record.roleTitle} — Assessment Report`,
+    metaSummary: `${record.trackLabel} · ${formatDurationMinutes(record.elapsedSeconds)} · Submitted ${submittedDate}`,
+    criteriaCountLabel: '1 scored criterion',
+    criteria: [
+      {
+        label: 'Deliverables Completed',
+        score: overallScore,
+        maxScore: 100,
+        note: `${completed} of ${total} deliverables completed in workspace`,
+        barColor: overallScore >= 85 ? 'teal' : 'blue',
+      },
+    ],
+    strengths:
+      completed === total
+        ? 'Completed all requested deliverables and submitted a structured workspace snapshot.'
+        : `Completed ${completed} of ${total} deliverables within the sprint window.`,
+    improvements:
+      completed < total
+        ? 'Finish remaining deliverables and add edge-case notes before final submission.'
+        : 'Continue documenting error recovery, edge cases, and rollout tradeoffs.',
+    submissionMethod: 'VettedSprint Workspace',
+    submissionDetail: `Submission ${record.submissionId} persisted with ${record.files.length} file snapshot(s).`,
+    sessionChecks,
+    submittedExplanation:
+      record.approachExplanation?.trim() ||
+      record.notes?.trim() ||
+      'No written explanation was attached to this submission.',
+    files: record.files ?? [],
+    uxChecks,
+    uxScreens,
+  };
+}
+
 export function FeedbackReportPage() {
   const { reportId } = useParams();
   const navigate = useNavigate();
+  const location = useLocation();
+  const locationState = (location.state as ReportLocationState | null) ?? null;
+
+  const [submissions, setSubmissions] = useState<SprintSubmissionRecord[]>(() =>
+    readAllSprintSubmissions(),
+  );
+
+  useEffect(() => {
+    const refresh = () => setSubmissions(readAllSprintSubmissions());
+    window.addEventListener('storage', refresh);
+    window.addEventListener(SUBMISSIONS_UPDATED_EVENT, refresh);
+    return () => {
+      window.removeEventListener('storage', refresh);
+      window.removeEventListener(SUBMISSIONS_UPDATED_EVENT, refresh);
+    };
+  }, []);
+
+  const feedbackReports = useMemo<Record<string, FeedbackReportRecord>>(() => {
+    const map: Record<string, FeedbackReportRecord> = {};
+    const source = [...submissions];
+    if (
+      locationState?.submission &&
+      !source.some(
+        (item) => item.reportId === locationState.submission?.reportId,
+      )
+    ) {
+      source.unshift(locationState.submission);
+    }
+
+    for (const sub of source) {
+      const built = buildReportFromSubmission(sub);
+      map[built.id] = built;
+      map[sub.submissionId] = built;
+    }
+    return map;
+  }, [submissions, locationState?.submission]);
+
+  const reportList = useMemo<FeedbackReportRecord[]>(() => {
+    const unique = new Map<string, FeedbackReportRecord>();
+    for (const entry of Object.values(feedbackReports)) {
+      unique.set(entry.id, entry);
+    }
+    return Array.from(unique.values());
+  }, [feedbackReports]);
 
   const storedAuth = useMemo(() => {
     try {
@@ -91,18 +273,34 @@ export function FeedbackReportPage() {
   const candidateTrack = (storedAuth?.track || 'Backend Engineering').split(' ')[0];
   const candidateCity = (storedAuth?.location || 'Lagos, Nigeria').split(',')[0];
 
-  const initialId =
-    reportId && FEEDBACK_REPORTS[reportId] ? reportId : '';
-  const [selectedId, setSelectedId] = useState(initialId);
+  const [selectedId, setSelectedId] = useState<string>(() => {
+    if (reportId && feedbackReports[reportId]) {
+      return feedbackReports[reportId].id;
+    }
+    if (locationState?.submission?.reportId) {
+      return locationState.submission.reportId;
+    }
+    return reportList[0]?.id ?? '';
+  });
   const [notice, setNotice] = useState<string | null>(null);
 
   useEffect(() => {
-    setSelectedId(reportId && FEEDBACK_REPORTS[reportId] ? reportId : '');
-  }, [reportId]);
+    if (reportId && feedbackReports[reportId]) {
+      setSelectedId(feedbackReports[reportId].id);
+      return;
+    }
+    if (locationState?.submission?.reportId) {
+      setSelectedId(locationState.submission.reportId);
+      return;
+    }
+    if (!selectedId && reportList[0]) {
+      setSelectedId(reportList[0].id);
+    }
+  }, [reportId, feedbackReports, locationState?.submission?.reportId, reportList, selectedId]);
 
   const report = useMemo(
-    () => (selectedId ? FEEDBACK_REPORTS[selectedId] ?? null : null),
-    [selectedId],
+    () => (selectedId ? feedbackReports[selectedId] ?? null : null),
+    [selectedId, feedbackReports],
   );
 
   const sessionSprintState = useMemo(() => {
@@ -178,8 +376,8 @@ export function FeedbackReportPage() {
 
   function handleSelectReport(nextId: string) {
     setSelectedId(nextId);
-    if (nextId && FEEDBACK_REPORTS[nextId]) {
-      navigate(`/candidate/reports/${nextId}`, {
+    if (nextId && feedbackReports[nextId]) {
+      navigate(`/candidate/reports/${encodeURIComponent(nextId)}`, {
         state: { section: 'feedback-report', activeTab: 'feedback-report' },
       });
     } else {
@@ -192,6 +390,12 @@ export function FeedbackReportPage() {
   function handleDownloadSummary() {
     if (!report) return;
 
+    const checkedCount = [
+      report.uxChecks.preserveState,
+      report.uxChecks.recoveryCta,
+      report.uxChecks.a11yContrast,
+    ].filter(Boolean).length;
+
     const content = [
       report.title,
       `Score: ${report.overallScore}/100 (${report.badgeText})`,
@@ -203,6 +407,7 @@ export function FeedbackReportPage() {
       '',
       `Strengths: ${report.strengths}`,
       `Next improvements: ${report.improvements}`,
+      `UX checks (${checkedCount}/3): preserveState=${report.uxChecks.preserveState}, recoveryCta=${report.uxChecks.recoveryCta}, a11yContrast=${report.uxChecks.a11yContrast}`,
       `Submitted explanation: ${report.submittedExplanation}`,
     ].join('\n');
 
@@ -366,7 +571,7 @@ export function FeedbackReportPage() {
               </span>
             </div>
 
-            {REPORT_LIST.length > 0 && (
+            {reportList.length > 0 && (
               <div className="flex items-center gap-2">
                 <label
                   htmlFor="report-switcher"
@@ -380,7 +585,7 @@ export function FeedbackReportPage() {
                   onChange={(e) => handleSelectReport(e.target.value)}
                   className="rounded-lg border border-slate-200/90 bg-white px-3 py-1.5 text-[11px] font-medium text-[#0F172A] focus:border-[#0B7B71] focus:outline-none"
                 >
-                  {REPORT_LIST.map((item) => (
+                  {reportList.map((item) => (
                     <option key={item.id} value={item.id}>
                       {item.dropdownLabel}
                     </option>
@@ -499,6 +704,106 @@ export function FeedbackReportPage() {
                       </p>
                     </div>
                   </div>
+
+                  {report.files.length > 0 && (
+                    <div className="rounded-xl border border-slate-200/80 bg-white p-5 shadow-2xs sm:p-6">
+                      <div className="flex items-center gap-2 text-sm font-bold text-[#0F172A]">
+                        <FileCode2 className="h-4 w-4 text-[#0B7B71]" />
+                        <span>Submitted files</span>
+                      </div>
+                      <div className="mt-3 space-y-3">
+                        {report.files.map((file) => (
+                          <div
+                            key={file.name}
+                            className="overflow-hidden rounded-lg border border-slate-200/80 bg-slate-50"
+                          >
+                            <div className="flex items-center justify-between border-b border-slate-200/70 bg-white px-3 py-1.5 text-[11px]">
+                              <span className="font-mono font-semibold text-slate-900">
+                                {file.name}
+                              </span>
+                              <span className="text-slate-500">
+                                {file.language}
+                              </span>
+                            </div>
+                            <pre className="max-h-52 overflow-auto p-3 font-mono text-[11px] leading-relaxed text-slate-800">
+                              {file.content}
+                            </pre>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {report.uxScreens.length > 0 && (
+                    <div className="rounded-xl border border-slate-200/80 bg-white p-5 shadow-2xs sm:p-6">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-2 text-sm font-bold text-[#0F172A]">
+                          <Layers className="h-4 w-4 text-[#1F53C4]" />
+                          <span>UX artboard states</span>
+                        </div>
+                        <span className="text-[11px] font-semibold text-[#0B7B71]">
+                          {
+                            [
+                              report.uxChecks.preserveState,
+                              report.uxChecks.recoveryCta,
+                              report.uxChecks.a11yContrast,
+                            ].filter(Boolean).length
+                          }
+                          /3 UX checks passed
+                        </span>
+                      </div>
+
+                      <div className="mt-3 flex flex-wrap gap-1.5">
+                        {(
+                          [
+                            ['preserveState', 'Preserve state'],
+                            ['recoveryCta', 'Recovery CTA'],
+                            ['a11yContrast', 'A11y contrast'],
+                          ] as const
+                        ).map(([key, label]) => {
+                          const passed = report.uxChecks[key];
+                          return (
+                            <span
+                              key={key}
+                              className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[10px] font-semibold ${
+                                passed
+                                  ? 'bg-[#DFF2EE] text-[#0B7B71]'
+                                  : 'bg-slate-100 text-slate-500'
+                              }`}
+                            >
+                              <CheckCircle2 className="h-3 w-3" />
+                              <span>
+                                {label}: {passed ? 'Passed' : 'Unchecked'}
+                              </span>
+                            </span>
+                          );
+                        })}
+                      </div>
+
+                      <div className="mt-3.5 grid grid-cols-1 gap-3 sm:grid-cols-2">
+                        {report.uxScreens.map((screen) => (
+                          <div
+                            key={screen.id}
+                            className="rounded-lg border border-slate-200/80 bg-[#FAFBFB] p-3.5"
+                          >
+                            <span className="inline-block rounded-full bg-[#DFF2EE] px-2 py-0.5 text-[10px] font-semibold text-[#0B7B71]">
+                              {screen.label}
+                            </span>
+                            {screen.title && (
+                              <p className="mt-2 text-xs font-bold text-slate-900">
+                                {screen.title}
+                              </p>
+                            )}
+                            {screen.helper && (
+                              <p className="mt-1 text-[11px] text-slate-600">
+                                {screen.helper}
+                              </p>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
                 </div>
 
                 <div className="space-y-5 lg:col-span-5">

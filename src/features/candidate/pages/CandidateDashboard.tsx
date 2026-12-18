@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useLocation, useNavigate, useParams } from 'react-router-dom';
-
 import {
   LayoutGrid,
   Briefcase,
@@ -28,6 +27,14 @@ import {
   saveCandidateTracks,
   type TrackOption,
 } from '../../../utils/candidateTracks';
+import { useAssessmentTelemetry } from '../../../hooks/useAssessmentTelemetry';
+import { prepareCandidateSprintLaunch } from '../../../utils/publishedSprintBrief';
+import {
+  readAllSprintSubmissions,
+  saveSprintSubmission,
+  SUBMISSIONS_UPDATED_EVENT,
+  type SprintSubmissionRecord,
+} from '../../../utils/sprintSubmissions';
 
 type NavSection =
   | 'dashboard'
@@ -57,7 +64,21 @@ type TrackFilter =
   | 'QA & Testing'
   | 'Operations';
 
+type NormalizedTrack = Exclude<TrackFilter, 'All roles'> | 'General';
+
 type AssessmentFilter = 'All' | 'In Progress' | 'In Review' | 'Verified';
+
+interface StoredAuthRecord {
+  id?: string;
+  candidateId?: string;
+  memberId?: string;
+  name?: string;
+  email?: string;
+  track?: string;
+  tracks?: string[];
+  demonstratedSkills?: string[];
+  location?: string;
+}
 
 interface CriterionScore {
   label: string;
@@ -138,7 +159,7 @@ interface JobOpeningItem {
   companyAndLocation: string;
   compensation: string;
   applicantsCount: number;
-  track: Exclude<TrackFilter, 'All roles'>;
+  track: NormalizedTrack;
   trackLabel: string;
   trackBadge: string;
   durationLabel: string;
@@ -160,6 +181,41 @@ interface VerifiedSprintItem {
   badgeTone: 'teal' | 'blue';
 }
 
+interface EmployerPostedListMeta {
+  id?: string;
+  jobId?: string;
+  sprintId?: string;
+  status?: string;
+  accessOpen?: boolean;
+  applicantsCount?: number;
+}
+
+interface PublishedEmployerJobBrief {
+  id?: string;
+  jobId?: string;
+  sprintId?: string;
+  title?: string;
+  roleTitle?: string;
+  company?: string;
+  companyName?: string;
+  location?: string;
+  companyAndLocation?: string;
+  compensation?: string;
+  applicantsCount?: number;
+  track?: string;
+  trackLabel?: string;
+  durationLabel?: string;
+  description?: string;
+  sprintName?: string;
+  sprintBadge?: string;
+  sprintBadgeTone?: 'teal' | 'slate';
+  status?: string;
+  accessOpen?: boolean;
+  instructions?: string[];
+  starterResources?: StarterResource[];
+  rubric?: RubricCriterion[];
+}
+
 const LOCATION_TIMEZONE_OPTIONS = [
   'Lagos, Nigeria (UTC+1 / WAT)',
   'Abuja, Nigeria (UTC+1 / WAT)',
@@ -173,546 +229,12 @@ const LOCATION_TIMEZONE_OPTIONS = [
   'San Francisco, USA (UTC-8 / PST)',
 ] as const;
 
-const VERIFIED_MICRO_SPRINTS: VerifiedSprintItem[] = [];
+const EMPLOYER_JOBS_STORAGE_KEY = 'vettedsprint_employer_jobs_by_id';
+const EMPLOYER_POSTED_LISTS_STORAGE_KEY =
+  'vettedsprint_employer_posted_lists_by_id';
+const EMPLOYER_JOBS_UPDATED_EVENT = 'vettedsprint:employer-jobs-updated';
 
-const FEEDBACK_REPORTS: Record<string, FeedbackReportRecord> = {};
-
-const REPORT_LIST = Object.values(FEEDBACK_REPORTS);
-
-const ASSESSMENT_ITEMS: AssessmentRowItem[] = [];
-
-const ASSESSMENT_HISTORY: AssessmentHistoryItem[] = [];
-
-const JOB_OPENINGS: JobOpeningItem[] = [
-  {
-    id: 'junior-backend-node',
-    sprintId: 'sprint-1',
-    title: 'Junior Backend Engineer (Node.js)',
-    companyAndLocation: 'KoraPay · Remote (EMEA)',
-    compensation: '',
-    applicantsCount: 0,
-    track: 'Backend',
-    trackLabel: 'Backend Engineering',
-    trackBadge: 'Backend Engineering',
-    durationLabel: 'Duration ~30 mins',
-    description:
-      'Join our payments infrastructure team building high-throughput API gateways and resilient webhook pipelines.',
-    sprintName: 'API Rate-Limiter Middleware',
-    sprintBadge: '3–5 days',
-    sprintBadgeTone: 'teal',
-    instructions: [
-      'Enforce a configurable burst capacity (default 20) and steady refill rate per API key.',
-      'Return 429 Too Many Requests with an integer Retry-After header when exhausted.',
-      'Keep the store adapter swappable so in-memory and Redis-backed stores share one interface.',
-      'Include a short written Explanation of Approach describing your design tradeoffs.',
-    ],
-    starterResources: [
-      { file: 'src/rateLimiter.ts', tag: 'Starter module' },
-      { file: 'src/storeAdapter.ts', tag: 'Store interface' },
-      { file: 'src/rateLimiter.test.ts', tag: '4 unit checks' },
-    ],
-    rubric: [
-      {
-        title: 'Correctness & Edge Cases',
-        weight: '40%',
-        description:
-          'Accurate burst refill math, per-key isolation, and Retry-After header precision.',
-      },
-      {
-        title: 'Code Clarity & Modularity',
-        weight: '35%',
-        description:
-          'Clean TypeScript interfaces, readable naming, and swappable store separation.',
-      },
-      {
-        title: 'Explanation of Approach',
-        weight: '25%',
-        description:
-          'Clear reasoning on concurrency, distributed store tradeoffs, and edge-case handling.',
-      },
-    ],
-  },
-  {
-    id: 'product-data-analyst',
-    sprintId: 'sprint-2',
-    title: 'Product Data Analyst',
-    companyAndLocation: 'Moniepoint Global · Remote',
-    compensation: '',
-    applicantsCount: 0,
-    track: 'Data Analysis',
-    trackLabel: 'Data Analysis',
-    trackBadge: 'Data Analysis',
-    durationLabel: 'Duration ~35 mins',
-    description:
-      'Partner with product squads to diagnose merchant checkout conversion and design self-serve analytics dashboards.',
-    sprintName: 'Checkout Funnel Diagnostics',
-    sprintBadge: '4 days',
-    sprintBadgeTone: 'slate',
-    instructions: [
-      'Compute stage-by-stage conversion and drop-off rates across checkout steps.',
-      'Segment conversion by payment method and device cohort to surface anomalies.',
-      'Define primary success metrics, guardrails, and rollout criteria for an A/B test.',
-      'Include a short written Explanation of Approach describing your analytical tradeoffs.',
-    ],
-    starterResources: [
-      { file: 'src/checkout_funnel.sql', tag: 'Starter query' },
-      { file: 'src/conversion_rate.sql', tag: 'Conversion SQL' },
-      { file: 'src/experiment_hypothesis.md', tag: 'Experiment plan' },
-    ],
-    rubric: [
-      {
-        title: 'Analytical Rigor & Edge Cases',
-        weight: '40%',
-        description:
-          'Accurate event deduplication, funnel math, and null/zero guards.',
-      },
-      {
-        title: 'SQL Structure & Clarity',
-        weight: '35%',
-        description:
-          'Readable CTEs, clear breakdowns, and reproducible cohort definitions.',
-      },
-      {
-        title: 'Explanation of Approach',
-        weight: '25%',
-        description:
-          'Clear reasoning on experiment framing, guardrails, and product recommendations.',
-      },
-    ],
-  },
-  {
-    id: 'associate-product-manager',
-    sprintId: 'sprint-3',
-    title: 'Associate Product Manager',
-    companyAndLocation: 'Helium Health · Remote',
-    compensation: '$40k–$52k',
-    applicantsCount: 0,
-    track: 'Product',
-    trackLabel: 'Product Management',
-    trackBadge: 'Product Management',
-    durationLabel: 'Duration ~30 mins',
-    description:
-      'Own clinic onboarding workflows across West and East Africa, turning field research into clear sprint specs.',
-    sprintName: 'Onboarding Activation PRD',
-    sprintBadge: '5 days',
-    sprintBadgeTone: 'slate',
-    instructions: [
-      'Identify the top onboarding blockers preventing new clinics from completing first setup.',
-      'Separate V1 scope from explicit non-goals and define a clear activation metric.',
-      'Specify user-facing fallback states while document verification is pending or rejected.',
-      'Include a short written Explanation of Approach describing your scope tradeoffs.',
-    ],
-    starterResources: [
-      { file: 'src/activation_prd.md', tag: 'PRD draft' },
-      { file: 'src/fallback_states.md', tag: 'Fallback states' },
-      { file: 'src/metrics_plan.md', tag: 'Activation KPIs' },
-    ],
-    rubric: [
-      {
-        title: 'Problem Framing & Edge States',
-        weight: '40%',
-        description:
-          'Sharp root-cause diagnosis, realistic user states, and clear acceptance criteria.',
-      },
-      {
-        title: 'Prioritization & Spec Structure',
-        weight: '35%',
-        description:
-          'Disciplined V1 scope, measurable KPIs, and clean requirement hierarchy.',
-      },
-      {
-        title: 'Explanation of Approach',
-        weight: '25%',
-        description:
-          'Clear reasoning on sequencing, risk mitigation, and stakeholder tradeoffs.',
-      },
-    ],
-  },
-  {
-    id: 'junior-security-engineer',
-    sprintId: 'sprint-4',
-    title: 'Junior Security Engineer',
-    companyAndLocation: 'Flutterwave Cloud · Remote',
-    compensation: '$45k–$58k',
-    applicantsCount: 0,
-    track: 'Cybersecurity',
-    trackLabel: 'Cybersecurity',
-    trackBadge: 'Cybersecurity',
-    durationLabel: 'Duration ~30 mins',
-    description:
-      'Audit authentication services, harden token rotation policies, and automate security regression checks.',
-    sprintName: 'OAuth2 Token Rotation Audit',
-    sprintBadge: '3 days',
-    sprintBadgeTone: 'slate',
-    instructions: [
-      'Rotate refresh tokens on exchange and mark consumed tokens as used.',
-      'Revoke the full token family immediately when reuse of an already-used token is detected.',
-      'Reject missing, expired, or explicitly revoked tokens with clear error reasons.',
-      'Include a short written Explanation of Approach describing your security tradeoffs.',
-    ],
-    starterResources: [
-      { file: 'src/tokenRotation.ts', tag: 'Starter module' },
-      { file: 'src/familyRevocation.ts', tag: 'Store interface' },
-      { file: 'src/tokenRotation.test.ts', tag: '4 security checks' },
-    ],
-    rubric: [
-      {
-        title: 'Security Logic & Edge Cases',
-        weight: '40%',
-        description:
-          'Replay detection, expiry boundary checks, and safe family revocation.',
-      },
-      {
-        title: 'Code Clarity & Modularity',
-        weight: '35%',
-        description:
-          'Clean TypeScript types, explicit status reasons, and modular store interface.',
-      },
-      {
-        title: 'Explanation of Approach',
-        weight: '25%',
-        description:
-          'Clear reasoning on threat model coverage, incident response, and session tradeoffs.',
-      },
-    ],
-  },
-  {
-    id: 'frontend-engineer-react',
-    sprintId: 'sprint-5',
-    title: 'Frontend Engineer (React & TypeScript)',
-    companyAndLocation: 'Paystack · Lagos / Hybrid',
-    compensation: '$38k–$46k',
-    applicantsCount: 0,
-    track: 'Frontend',
-    trackLabel: 'Frontend Engineering',
-    trackBadge: 'Frontend Engineering',
-    durationLabel: 'Duration ~30 mins',
-    description:
-      'Build reliable filtering, search, and retry state helpers for a financial transaction ledger with predictable UI transitions.',
-    sprintName: 'Ledger Filter & Retry State',
-    sprintBadge: '4 days',
-    sprintBadgeTone: 'slate',
-    instructions: [
-      'Filter ledger rows accurately by status and case-insensitive reference or currency search.',
-      'Guard retry actions so only eligible failed transactions can be retried.',
-      'Keep helper functions pure, typed, and easy to test across empty/filtered states.',
-      'Include a short written Explanation of Approach describing your state and UX tradeoffs.',
-    ],
-    starterResources: [
-      { file: 'src/ledgerFilter.ts', tag: 'Filter logic' },
-      { file: 'src/retryState.ts', tag: 'Retry guard' },
-      { file: 'src/ledgerFilter.test.ts', tag: '4 UI checks' },
-    ],
-    rubric: [
-      {
-        title: 'UI Behavior & Edge Cases',
-        weight: '40%',
-        description:
-          'Accurate combined status + search filtering, whitespace handling, and retry guards.',
-      },
-      {
-        title: 'Component & State Clarity',
-        weight: '35%',
-        description:
-          'Clean TypeScript types, predictable state transitions, and readable helpers.',
-      },
-      {
-        title: 'Explanation of Approach',
-        weight: '25%',
-        description:
-          'Clear reasoning on derived state, user feedback, and UX tradeoffs.',
-      },
-    ],
-  },
-  {
-    id: 'devops-cloud-engineer',
-    sprintId: 'sprint-6',
-    title: 'Junior DevOps & Cloud Engineer',
-    companyAndLocation: 'Infraloom · Remote (EMEA/Africa)',
-    compensation: '$42k–$52k',
-    applicantsCount: 0,
-    track: 'DevOps & Cloud',
-    trackLabel: 'DevOps & Cloud',
-    trackBadge: 'DevOps & Cloud',
-    durationLabel: 'Duration ~35 mins',
-    description:
-      'Implement a canary deployment gate that holds promotion until replicas are ready and rolls back when error rate or latency breaches SLOs.',
-    sprintName: 'Zero-Downtime Rollout Guard',
-    sprintBadge: '4 days',
-    sprintBadgeTone: 'slate',
-    instructions: [
-      'Hold rollout promotion until all expected replicas are ready.',
-      'Trigger automatic rollback when error rate or p95 latency exceeds safe thresholds.',
-      'Keep gate evaluation deterministic and typed for CI/CD pipeline verification.',
-      'Include a short written Explanation of Approach describing your reliability tradeoffs.',
-    ],
-    starterResources: [
-      { file: 'src/rolloutGuard.ts', tag: 'Rollout gate' },
-      { file: 'src/sloThresholds.ts', tag: 'SLO defaults' },
-      { file: 'src/rolloutGuard.test.ts', tag: '4 rollout checks' },
-    ],
-    rubric: [
-      {
-        title: 'Reliability Logic & Edge Cases',
-        weight: '40%',
-        description:
-          'Accurate hold vs. rollback vs. promote decisions and zero-replica guards.',
-      },
-      {
-        title: 'Policy Structure & Clarity',
-        weight: '35%',
-        description:
-          'Clean TypeScript types, configurable thresholds, and readable gate logic.',
-      },
-      {
-        title: 'Explanation of Approach',
-        weight: '25%',
-        description:
-          'Clear reasoning on progressive delivery, alert fatigue, and rollback tradeoffs.',
-      },
-    ],
-  },
-  {
-    id: 'ui-ux-designer',
-    sprintId: 'sprint-7',
-    title: 'Product / UI/UX Designer',
-    companyAndLocation: 'NestPay · Remote (NG / EMEA)',
-    compensation: '$35k–$44k',
-    applicantsCount: 0,
-    track: 'UI/UX',
-    trackLabel: 'UI/UX Design',
-    trackBadge: 'UI/UX Design',
-    durationLabel: 'Duration ~35 mins',
-    description:
-      'Design clear UI states, recovery guidance, and step progression for a multi-step KYC verification flow across desktop and mobile.',
-    sprintName: 'KYC Flow & State Audit',
-    sprintBadge: '4 days',
-    sprintBadgeTone: 'slate',
-    instructions: [
-      'Define clear state messaging and recovery instructions for failed or blurry document uploads.',
-      'Maintain clear step progress and primary vs. secondary action hierarchy across viewports.',
-      'Document accessibility considerations and UX tradeoffs in the design canvas spec.',
-      'Include a short written Explanation of Approach describing your UX tradeoffs.',
-    ],
-    starterResources: [
-      { file: 'src/kyc_states.md', tag: 'Flow states' },
-      { file: 'src/recovery_copy.md', tag: 'Recovery copy' },
-      { file: 'src/a11y_checklist.md', tag: 'Accessibility' },
-    ],
-    rubric: [
-      {
-        title: 'User Flow & Edge States',
-        weight: '40%',
-        description:
-          'Complete state coverage, actionable error recovery, and clear progression.',
-      },
-      {
-        title: 'Visual Hierarchy & Consistency',
-        weight: '35%',
-        description:
-          'Cohesive state copy, structured notes, and responsive desktop/mobile framing.',
-      },
-      {
-        title: 'Explanation of Approach',
-        weight: '25%',
-        description:
-          'Clear UX reasoning on friction reduction, clarity, and design tradeoffs.',
-      },
-    ],
-  },
-  {
-    id: 'executive-virtual-assistant',
-    sprintId: 'sprint-8',
-    title: 'Executive Virtual Assistant',
-    companyAndLocation: 'Northbridge Ops · Remote',
-    compensation: '$18k–$24k',
-    applicantsCount: 0,
-    track: 'Virtual Assistance',
-    trackLabel: 'Virtual Assistance',
-    trackBadge: 'Virtual Assistance',
-    durationLabel: 'Duration ~30 mins',
-    description:
-      'Triage incoming executive priorities, resolve calendar conflicts without eroding deep-work blocks, and prepare a crisp daily brief.',
-    sprintName: 'Inbox Triage & Calendar Brief',
-    sprintBadge: '3 days',
-    sprintBadgeTone: 'slate',
-    instructions: [
-      'Rank urgent/deadline-sensitive items (P1) ahead of scheduling conflicts (P2) and routine updates (P3).',
-      'Resolve overlapping calendar slots while protecting deep-work blocks and stating timezones explicitly.',
-      'Draft concise executive notes and follow-up actions with minimal back-and-forth.',
-      'Include a short written Explanation of Approach describing your prioritization rules.',
-    ],
-    starterResources: [
-      { file: 'src/inbox_triage.md', tag: 'Priority queue' },
-      { file: 'src/calendar_rules.md', tag: 'Calendar rules' },
-      { file: 'src/daily_brief.md', tag: 'Daily brief' },
-    ],
-    rubric: [
-      {
-        title: 'Prioritization & Schedule Accuracy',
-        weight: '40%',
-        description:
-          'Sound urgency ranking, zero conflicting meeting slots, and explicit timezones.',
-      },
-      {
-        title: 'Communication & Organization',
-        weight: '35%',
-        description:
-          'Crisp summaries, clear action ownership, and structured daily brief notes.',
-      },
-      {
-        title: 'Explanation of Approach',
-        weight: '25%',
-        description:
-          'Thoughtful reasoning on focus protection, escalation, and tradeoffs.',
-      },
-    ],
-  },
-  {
-    id: 'people-hr-coordinator',
-    sprintId: 'sprint-9',
-    title: 'People & HR Operations Coordinator',
-    companyAndLocation: 'Ledgerly · Hybrid (Lagos / Remote)',
-    compensation: '$26k–$34k',
-    applicantsCount: 0,
-    track: 'HR',
-    trackLabel: 'HR & People Ops',
-    trackBadge: 'HR & People Ops',
-    durationLabel: 'Duration ~30 mins',
-    description:
-      'Build a structured 30-60-90 onboarding plan and objective 1–4 interview rubric that set new hires up for success.',
-    sprintName: 'Onboarding & Interview Rubric',
-    sprintBadge: '4 days',
-    sprintBadgeTone: 'slate',
-    instructions: [
-      'Define clear pre-boarding, Week 1, and 30-60-90 milestones with assigned owners.',
-      'Establish objective 1–4 rubric criteria tied to observable job behaviors.',
-      'Specify escalation steps when onboarding blockers threaten Day 1 readiness.',
-      'Include a short written Explanation of Approach describing your people-ops tradeoffs.',
-    ],
-    starterResources: [
-      { file: 'src/onboarding_plan.md', tag: '30-60-90 plan' },
-      { file: 'src/interview_rubric.md', tag: '1-4 rubric' },
-      { file: 'src/escalation_path.md', tag: 'Escalation SOP' },
-    ],
-    rubric: [
-      {
-        title: 'Process Rigor & Fairness',
-        weight: '40%',
-        description:
-          'Structured milestones, unbiased rubric anchors, and clear ownership.',
-      },
-      {
-        title: 'Documentation & Clarity',
-        weight: '35%',
-        description:
-          'Well-organized checklists, clear expectations, and practical escalation rules.',
-      },
-      {
-        title: 'Explanation of Approach',
-        weight: '25%',
-        description:
-          'Sound reasoning on new-hire ramp speed, fairness, and tradeoffs.',
-      },
-    ],
-  },
-  {
-    id: 'qa-automation-engineer',
-    sprintId: 'sprint-10',
-    title: 'QA & Test Automation Engineer',
-    companyAndLocation: 'PayGrid · Remote',
-    compensation: '$34k–$42k',
-    applicantsCount: 0,
-    track: 'QA & Testing',
-    trackLabel: 'QA & Testing',
-    trackBadge: 'QA & Testing',
-    durationLabel: 'Duration ~30 mins',
-    description:
-      'Write deterministic validation and idempotency checks for payment transfer requests so duplicate retries and malformed inputs are caught reliably.',
-    sprintName: 'Idempotency & Regression Suite',
-    sprintBadge: '3 days',
-    sprintBadgeTone: 'slate',
-    instructions: [
-      'Validate non-empty idempotency keys and positive integer transfer amounts.',
-      'Detect payload mismatches when the same idempotency key is reused with different data.',
-      'Cover boundary cases and document risk prioritization in test notes.',
-      'Include a short written Explanation of Approach describing your test coverage tradeoffs.',
-    ],
-    starterResources: [
-      { file: 'src/idempotencyCheck.ts', tag: 'Validation logic' },
-      { file: 'src/conflictDetector.ts', tag: 'Conflict check' },
-      { file: 'src/idempotencyCheck.test.ts', tag: 'Starter suite' },
-    ],
-    rubric: [
-      {
-        title: 'Test Coverage & Edge Cases',
-        weight: '40%',
-        description:
-          'Strong boundary, negative, and idempotency conflict coverage.',
-      },
-      {
-        title: 'Test Maintainability & Clarity',
-        weight: '35%',
-        description:
-          'Deterministic assertions, clean helpers, and clear failure reasons.',
-      },
-      {
-        title: 'Explanation of Approach',
-        weight: '25%',
-        description:
-          'Clear reasoning on risk-based testing, flakiness prevention, and tradeoffs.',
-      },
-    ],
-  },
-  {
-    id: 'operations-analyst',
-    sprintId: 'sprint-11',
-    title: 'Business Operations Analyst',
-    companyAndLocation: 'FulfillFlow · Lagos / Hybrid',
-    compensation: '$30k–$38k',
-    applicantsCount: 0,
-    track: 'Operations',
-    trackLabel: 'Operations',
-    trackBadge: 'Operations',
-    durationLabel: 'Duration ~35 mins',
-    description:
-      'Audit regional hub fulfillment performance against SLA targets and define a practical escalation SOP with clear ownership and KPIs.',
-    sprintName: 'Fulfillment SLA & SOP Audit',
-    sprintBadge: '4 days',
-    sprintBadgeTone: 'slate',
-    instructions: [
-      'Flag hubs where on-time dispatch falls below target or exceptions exceed cap.',
-      'Define clear escalation triggers, owners, and response expectations for breaches.',
-      'Explain operational tradeoffs between fulfillment speed, exception handling, and cost.',
-      'Include a short written Explanation of Approach describing your operational tradeoffs.',
-    ],
-    starterResources: [
-      { file: 'src/hub_sla_audit.md', tag: 'SLA audit' },
-      { file: 'src/dispatch_sop.md', tag: 'Escalation SOP' },
-      { file: 'src/kpi_targets.md', tag: 'Weekly KPIs' },
-    ],
-    rubric: [
-      {
-        title: 'SLA & Root-Cause Logic',
-        weight: '40%',
-        description:
-          'Accurate breach identification, clear thresholds, and actionable escalation rules.',
-      },
-      {
-        title: 'SOP Structure & Clarity',
-        weight: '35%',
-        description:
-          'Clear ownership, practical steps, and measurable weekly KPIs.',
-      },
-      {
-        title: 'Explanation of Approach',
-        weight: '25%',
-        description:
-          'Sound reasoning on speed vs. cost tradeoffs and floor execution.',
-      },
-    ],
-  },
-];
+const JOB_OPENINGS: JobOpeningItem[] = [];
 
 const TRACK_FILTERS: TrackFilter[] = [
   'All roles',
@@ -738,6 +260,247 @@ const NAV_ITEMS: { id: NavSection; label: string; icon: typeof LayoutGrid }[] = 
   { id: 'profile', label: 'Profile', icon: User },
 ];
 
+function readStoredAuth(): StoredAuthRecord | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = localStorage.getItem('vettedsprint_auth');
+    return raw ? (JSON.parse(raw) as StoredAuthRecord) : null;
+  } catch {
+    return null;
+  }
+}
+
+function normalizeTrackFilter(rawTrack?: string): NormalizedTrack {
+  const value = (rawTrack || '').toLowerCase();
+  if (value.includes('backend')) return 'Backend';
+  if (value.includes('frontend') || value.includes('react')) return 'Frontend';
+  if (value.includes('ui') || value.includes('ux') || value.includes('design')) {
+    return 'UI/UX';
+  }
+  if (value.includes('data') || value.includes('analyst')) return 'Data Analysis';
+  if (value.includes('product') || value.includes('pm')) return 'Product';
+  if (value.includes('security') || value.includes('cyber')) {
+    return 'Cybersecurity';
+  }
+  if (value.includes('devops') || value.includes('cloud')) {
+    return 'DevOps & Cloud';
+  }
+  if (value.includes('virtual') || value.includes('assistant')) {
+    return 'Virtual Assistance';
+  }
+  if (value.includes('hr') || value.includes('people')) return 'HR';
+  if (value.includes('qa') || value.includes('test')) return 'QA & Testing';
+  if (value.includes('ops') || value.includes('operation')) return 'Operations';
+  return 'General';
+}
+
+function readEmployerPostedListsMap(): Record<string, EmployerPostedListMeta> {
+  if (typeof window === 'undefined') return {};
+  try {
+    const raw =
+      localStorage.getItem(EMPLOYER_POSTED_LISTS_STORAGE_KEY) ??
+      sessionStorage.getItem(EMPLOYER_POSTED_LISTS_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as unknown;
+
+    if (Array.isArray(parsed)) {
+      const map: Record<string, EmployerPostedListMeta> = {};
+      for (const entry of parsed) {
+        if (!entry || typeof entry !== 'object') continue;
+        const item = entry as EmployerPostedListMeta;
+        const key = (item.jobId || item.id || item.sprintId || '').trim();
+        if (key) map[key] = item;
+        if (item.sprintId) map[item.sprintId] = item;
+      }
+      return map;
+    }
+
+    if (parsed && typeof parsed === 'object') {
+      return parsed as Record<string, EmployerPostedListMeta>;
+    }
+    return {};
+  } catch {
+    return {};
+  }
+}
+
+function isEmployerJobOpen(
+  brief: PublishedEmployerJobBrief,
+  postedListsByKey: Record<string, EmployerPostedListMeta>,
+  keysToCheck: string[],
+): boolean {
+  const inlineStatus = (brief.status || '').trim().toLowerCase();
+  if (inlineStatus === 'closed' || brief.accessOpen === false) {
+    return false;
+  }
+
+  for (const key of keysToCheck) {
+    const meta = postedListsByKey[key];
+    if (!meta) continue;
+    if (meta.accessOpen === false) return false;
+    const metaStatus = (meta.status || '').trim().toLowerCase();
+    if (metaStatus === 'closed') return false;
+  }
+
+  return true;
+}
+
+export function mergeEmployerJobOpenings(
+  baseOpenings: JobOpeningItem[],
+): JobOpeningItem[] {
+  if (typeof window === 'undefined') return baseOpenings;
+
+  try {
+    const raw =
+      localStorage.getItem(EMPLOYER_JOBS_STORAGE_KEY) ??
+      sessionStorage.getItem(EMPLOYER_JOBS_STORAGE_KEY);
+    if (!raw) return baseOpenings;
+
+    const parsed = JSON.parse(raw) as unknown;
+    const entries: Array<[string, PublishedEmployerJobBrief]> = Array.isArray(
+      parsed,
+    )
+      ? parsed
+          .filter((item): item is PublishedEmployerJobBrief =>
+            Boolean(item && typeof item === 'object'),
+          )
+          .map((item, idx) => [
+            (
+              item.id ||
+              item.jobId ||
+              item.sprintId ||
+              `employer-job-${idx}`
+            ).trim(),
+            item,
+          ])
+      : parsed && typeof parsed === 'object'
+        ? Object.entries(parsed as Record<string, PublishedEmployerJobBrief>)
+        : [];
+
+    if (entries.length === 0) return baseOpenings;
+
+    const postedListsByKey = readEmployerPostedListsMap();
+    const mergedById = new Map<string, JobOpeningItem>();
+    const sprintIdToJobId = new Map<string, string>();
+
+    for (const job of baseOpenings) {
+      mergedById.set(job.id, job);
+      sprintIdToJobId.set(job.sprintId, job.id);
+    }
+
+    for (const [storageKey, brief] of entries) {
+      if (!brief || typeof brief !== 'object') continue;
+
+      const jobId = (brief.id || brief.jobId || storageKey).trim();
+      const sprintId = (brief.sprintId || jobId).trim();
+      if (!jobId) continue;
+
+      const keysToCheck = [storageKey, jobId, sprintId].filter(Boolean);
+      const isOpen = isEmployerJobOpen(brief, postedListsByKey, keysToCheck);
+
+      const existingBySprint = sprintIdToJobId.get(sprintId);
+      const targetId = mergedById.has(jobId)
+        ? jobId
+        : (existingBySprint ?? jobId);
+
+      if (!isOpen) {
+        if (!baseOpenings.some((job) => job.id === targetId)) {
+          mergedById.delete(targetId);
+        }
+        continue;
+      }
+
+      const previous = mergedById.get(targetId);
+      const meta =
+        keysToCheck.map((k) => postedListsByKey[k]).find(Boolean) ?? undefined;
+
+      const track = normalizeTrackFilter(brief.trackLabel || brief.track);
+      const trackLabel =
+        brief.trackLabel?.trim() || previous?.trackLabel || track;
+      const companyAndLocation =
+        brief.companyAndLocation?.trim() ||
+        [brief.company || brief.companyName, brief.location]
+          .filter(Boolean)
+          .join(' · ') ||
+        previous?.companyAndLocation ||
+        'Remote';
+
+      const normalized: JobOpeningItem = {
+        id: targetId,
+        sprintId,
+        title:
+          brief.title?.trim() ||
+          brief.roleTitle?.trim() ||
+          previous?.title ||
+          'Open Role',
+        companyAndLocation,
+        compensation: brief.compensation ?? previous?.compensation ?? '',
+        applicantsCount:
+          typeof brief.applicantsCount === 'number'
+            ? brief.applicantsCount
+            : typeof meta?.applicantsCount === 'number'
+              ? meta.applicantsCount
+              : (previous?.applicantsCount ?? 0),
+        track,
+        trackLabel,
+        trackBadge: trackLabel,
+        durationLabel:
+          brief.durationLabel?.trim() ||
+          previous?.durationLabel ||
+          'Duration ~30 mins',
+        description:
+          brief.description?.trim() ||
+          previous?.description ||
+          'Complete the practical sprint to apply directly with the hiring team.',
+        sprintName:
+          brief.sprintName?.trim() ||
+          previous?.sprintName ||
+          'Practical Role Sprint',
+        sprintBadge:
+          brief.sprintBadge?.trim() || previous?.sprintBadge || 'Live',
+        sprintBadgeTone:
+          brief.sprintBadgeTone ?? previous?.sprintBadgeTone ?? 'teal',
+        instructions:
+          brief.instructions && brief.instructions.length > 0
+            ? brief.instructions
+            : (previous?.instructions ?? [
+                'Complete the assigned deliverables within the workspace.',
+                'Include a concise Explanation of Approach covering key tradeoffs.',
+              ]),
+        starterResources:
+          brief.starterResources && brief.starterResources.length > 0
+            ? brief.starterResources
+            : (previous?.starterResources ?? [
+                { file: 'README.md', tag: 'Sprint brief' },
+              ]),
+        rubric:
+          brief.rubric && brief.rubric.length > 0
+            ? brief.rubric
+            : (previous?.rubric ?? [
+                {
+                  title: 'Execution & Edge Cases',
+                  weight: '50%',
+                  description:
+                    'Accuracy, completeness, and handling of edge cases.',
+                },
+                {
+                  title: 'Explanation of Approach',
+                  weight: '50%',
+                  description: 'Clarity of reasoning and tradeoffs.',
+                },
+              ]),
+      };
+
+      mergedById.set(targetId, normalized);
+      sprintIdToJobId.set(sprintId, targetId);
+    }
+
+    return Array.from(mergedById.values());
+  } catch {
+    return baseOpenings;
+  }
+}
+
 function formatTimer(totalSeconds: number): string {
   const safeSeconds = Math.max(0, Math.floor(totalSeconds));
   const mins = Math.floor(safeSeconds / 60);
@@ -745,12 +508,14 @@ function formatTimer(totalSeconds: number): string {
   return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
 }
 
+function formatDurationMinutes(elapsedSeconds: number): string {
+  const mins = Math.max(1, Math.round((elapsedSeconds || 0) / 60));
+  return `${mins} min`;
+}
+
 function getInitials(name: string): string {
-  const parts = name
-    .trim()
-    .split(/\s+/)
-    .filter(Boolean);
-  if (parts.length === 0) return 'AO';
+  const parts = name.trim().split(/\s+/).filter(Boolean);
+  if (parts.length === 0) return 'CD';
   if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
   return `${parts[0][0]}${parts[parts.length - 1][0]}`.toUpperCase();
 }
@@ -817,7 +582,7 @@ function getSubmittedSprintIds(): string[] {
     const ids = new Set<string>();
 
     if (submittedListRaw) {
-      const parsed = JSON.parse(submittedListRaw);
+      const parsed = JSON.parse(submittedListRaw) as unknown;
       if (Array.isArray(parsed)) {
         for (const entry of parsed) {
           if (typeof entry === 'string' && entry.trim()) {
@@ -843,13 +608,17 @@ function getSubmittedSprintIds(): string[] {
       }
     }
 
+    for (const record of readAllSprintSubmissions()) {
+      if (record.sprintId) ids.add(record.sprintId.trim());
+    }
+
     return Array.from(ids);
   } catch {
     return [];
   }
 }
 
-function markSprintSubmittedInStorage(sprintId: string, finalElapsed: number) {
+function markSprintSubmittedInStorage(sprintId: string, finalElapsed: number): void {
   try {
     const existing = new Set(getSubmittedSprintIds());
     existing.add(sprintId);
@@ -940,7 +709,7 @@ function readPersistedElapsedSeconds(sprintId: string | null): {
   }
 }
 
-function setStartedSprint(sprintId: string) {
+function setStartedSprint(sprintId: string): void {
   try {
     const remainingSubmitted = getSubmittedSprintIds().filter(
       (id) => id !== sprintId,
@@ -971,12 +740,169 @@ function setStartedSprint(sprintId: string) {
   }
 }
 
+function buildFeedbackReportFromSubmission(
+  record: SprintSubmissionRecord,
+): FeedbackReportRecord {
+  const total = Math.max(1, record.totalDeliverables || 1);
+  const completed = Math.min(
+    total,
+    Math.max(0, record.completedDeliverables || 0),
+  );
+  const overallScore = Math.round((completed / total) * 100);
+  const durationLabel = formatDurationMinutes(record.elapsedSeconds);
+  const submittedDate = new Date(record.submittedAt).toLocaleDateString();
+
+  return {
+    id: record.reportId,
+    dropdownLabel: `${record.roleTitle} (${overallScore}/100)`,
+    breadcrumbTrail: `Openings > ${record.roleTitle} > Submitted > Feedback Report`,
+    overallScore,
+    badgeText:
+      overallScore >= 70 ? 'Platform-verified sprint' : 'Submitted sprint',
+    title: `${record.roleTitle} — Assessment Report`,
+    metaSummary: `${record.trackLabel} · ${durationLabel} · Submitted ${submittedDate}`,
+    criteriaCountLabel: '1 scored criterion',
+    criteria: [
+      {
+        label: 'Deliverables Completed',
+        weight: '100%',
+        score: overallScore,
+        maxScore: 100,
+        note: `${completed} of ${total} deliverables completed in workspace`,
+        barColor: overallScore >= 85 ? 'teal' : 'blue',
+      },
+    ],
+    strengths:
+      completed === total
+        ? 'Completed all requested deliverables and submitted a structured workspace snapshot.'
+        : `Completed ${completed} of ${total} deliverables within the sprint window.`,
+    improvements:
+      completed < total
+        ? 'Finish remaining deliverables and expand edge-case notes before final submission.'
+        : 'Continue documenting concurrency, failure recovery, and rollout tradeoffs.',
+    submissionMethod: 'VettedSprint Workspace',
+    submissionDetail: `${record.files.length} file snapshot(s) persisted under submission ${record.submissionId}.`,
+    sessionChecks: [
+      'Incremental deliverable snapshot recorded',
+      'Original-work declaration attached',
+    ],
+    submittedExplanation:
+      record.approachExplanation ||
+      record.notes ||
+      'No written explanation was attached to this submission.',
+  };
+}
+
 export function CandidateDashboard() {
   const navigate = useNavigate();
   const location = useLocation();
 
   const { reportId } = useParams();
   const locationState = (location.state as CandidateNavState | null) ?? null;
+
+  const [employerJobsRevision, setEmployerJobsRevision] = useState(0);
+  const [authRevision, setAuthRevision] = useState(0);
+  const [submissions, setSubmissions] = useState<SprintSubmissionRecord[]>(() =>
+    readAllSprintSubmissions(),
+  );
+
+  useEffect(() => {
+    const refreshJobs = () => setEmployerJobsRevision((prev) => prev + 1);
+    const refreshSubmissions = () => setSubmissions(readAllSprintSubmissions());
+    const refreshAuth = () => setAuthRevision((prev) => prev + 1);
+
+    window.addEventListener('storage', refreshJobs);
+    window.addEventListener('focus', refreshJobs);
+    window.addEventListener('pageshow', refreshJobs);
+    window.addEventListener('visibilitychange', refreshJobs);
+    window.addEventListener(EMPLOYER_JOBS_UPDATED_EVENT, refreshJobs);
+
+    window.addEventListener('storage', refreshSubmissions);
+    window.addEventListener(SUBMISSIONS_UPDATED_EVENT, refreshSubmissions);
+
+    window.addEventListener('storage', refreshAuth);
+    return () => {
+      window.removeEventListener('storage', refreshJobs);
+      window.removeEventListener('focus', refreshJobs);
+      window.removeEventListener('pageshow', refreshJobs);
+      window.removeEventListener('visibilitychange', refreshJobs);
+      window.removeEventListener(EMPLOYER_JOBS_UPDATED_EVENT, refreshJobs);
+
+      window.removeEventListener('storage', refreshSubmissions);
+      window.removeEventListener(SUBMISSIONS_UPDATED_EVENT, refreshSubmissions);
+
+      window.removeEventListener('storage', refreshAuth);
+    };
+  }, []);
+
+  const allJobOpenings = useMemo(
+    () => mergeEmployerJobOpenings(JOB_OPENINGS),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [employerJobsRevision],
+  );
+
+  const feedbackReportsMap = useMemo<Record<string, FeedbackReportRecord>>(() => {
+    const map: Record<string, FeedbackReportRecord> = {};
+    for (const sub of submissions) {
+      const report = buildFeedbackReportFromSubmission(sub);
+      map[report.id] = report;
+      map[sub.submissionId] = report;
+    }
+    return map;
+  }, [submissions]);
+
+  const reportList = useMemo<FeedbackReportRecord[]>(() => {
+    const unique = new Map<string, FeedbackReportRecord>();
+    for (const report of Object.values(feedbackReportsMap)) {
+      unique.set(report.id, report);
+    }
+    return Array.from(unique.values());
+  }, [feedbackReportsMap]);
+
+  const assessmentHistory = useMemo<AssessmentHistoryItem[]>(() => {
+    return submissions.map((sub) => {
+      const total = Math.max(1, sub.totalDeliverables || 1);
+      const pct = Math.round(
+        (Math.min(total, sub.completedDeliverables || 0) / total) * 100,
+      );
+      const isVerified = pct >= 70;
+      return {
+        id: sub.submissionId,
+        reportId: sub.reportId,
+        title: sub.roleTitle,
+        versionAndDate: `Submitted ${new Date(sub.submittedAt).toLocaleDateString()}`,
+        track: sub.trackLabel,
+        timeSpent: formatDurationMinutes(sub.elapsedSeconds),
+        scoreLabel: `${pct}/100`,
+        scoreVariant: pct >= 85 ? 'verified-teal' : 'verified-blue',
+        status: isVerified ? 'Verified' : 'In Review',
+        actionLabel: 'View report',
+        summary:
+          sub.approachExplanation ||
+          sub.notes ||
+          'Submitted via VettedSprint Workspace.',
+      };
+    });
+  }, [submissions]);
+
+  const verifiedMicroSprints = useMemo<VerifiedSprintItem[]>(() => {
+    return submissions
+      .map((sub) => {
+        const total = Math.max(1, sub.totalDeliverables || 1);
+        const pct = Math.round(
+          (Math.min(total, sub.completedDeliverables || 0) / total) * 100,
+        );
+        return {
+          id: sub.submissionId,
+          reportId: sub.reportId,
+          title: sub.roleTitle,
+          subtitle: `${sub.trackLabel} · ${formatDurationMinutes(sub.elapsedSeconds)}`,
+          scoreLabel: `${pct}/100`,
+          badgeTone: (pct >= 85 ? 'teal' : 'blue') as 'teal' | 'blue',
+        };
+      })
+      .filter((item) => Number.parseInt(item.scoreLabel, 10) >= 70);
+  }, [submissions]);
 
   const [submittedSprintIds, setSubmittedSprintIds] = useState<string[]>(() =>
     getSubmittedSprintIds(),
@@ -996,42 +922,85 @@ export function CandidateDashboard() {
 
   const activeSprintOpening = useMemo(() => {
     if (!hasStartedAssessment || !activeSprintId) return null;
-    return JOB_OPENINGS.find((job) => job.sprintId === activeSprintId) ?? null;
-  }, [hasStartedAssessment, activeSprintId]);
+    return (
+      allJobOpenings.find((job) => job.sprintId === activeSprintId) ?? null
+    );
+  }, [hasStartedAssessment, activeSprintId, allJobOpenings]);
 
-  const storedAuth = useMemo(() => {
-    try {
-      const raw = localStorage.getItem('vettedsprint_auth');
-      return raw
-        ? (JSON.parse(raw) as {
-            name?: string;
-            email?: string;
-            track?: string;
-            tracks?: string[];
-            demonstratedSkills?: string[];
-            location?: string;
-          })
-        : null;
-    } catch {
-      return null;
+  const assessmentItems = useMemo<AssessmentRowItem[]>(() => {
+    const rows: AssessmentRowItem[] = [];
+
+    if (activeSprintOpening && !isActiveSprintSubmitted) {
+      rows.push({
+        id: `active-${activeSprintOpening.sprintId}`,
+        sprintId: activeSprintOpening.sprintId,
+        reportId: '',
+        status: 'In Progress',
+        statusPillTone: 'mint',
+        categoryAndCompany: activeSprintOpening.companyAndLocation,
+        title: activeSprintOpening.sprintName,
+        metaLine: `${activeSprintOpening.title} · ${activeSprintOpening.trackLabel}`,
+        actionLabel: 'Resume sprint',
+        actionTone: 'teal',
+        submissionSummary: activeSprintOpening.description,
+      });
     }
-  }, []);
 
-  const defaultFullName =
-    storedAuth?.name && storedAuth.name.includes(' ')
-      ? storedAuth.name
-      : 'Amara Okafor';
+    for (const sub of submissions) {
+      const total = Math.max(1, sub.totalDeliverables || 1);
+      const pct = Math.round(
+        (Math.min(total, sub.completedDeliverables || 0) / total) * 100,
+      );
+      const isVerified = pct >= 70;
+      rows.push({
+        id: sub.submissionId,
+        sprintId: sub.sprintId,
+        reportId: sub.reportId,
+        status: isVerified ? 'Verified' : 'In Review',
+        statusPillTone: isVerified ? 'blue' : 'slate',
+        categoryAndCompany: sub.trackLabel,
+        scoreBadge: `${pct}/100`,
+        scoreBadgeTone: pct >= 85 ? 'teal' : 'blue',
+        title: sub.roleTitle,
+        metaLine: `Submitted ${new Date(sub.submittedAt).toLocaleDateString()} · ${formatDurationMinutes(sub.elapsedSeconds)}`,
+        actionLabel: 'View feedback',
+        actionTone: 'mint',
+        submissionSummary:
+          sub.approachExplanation ||
+          `${sub.completedDeliverables}/${sub.totalDeliverables} deliverables completed.`,
+        submittedAt: sub.submittedAt,
+        durationLabel: formatDurationMinutes(sub.elapsedSeconds),
+        deliverablesNote: `${sub.completedDeliverables}/${sub.totalDeliverables} deliverables`,
+      });
+    }
+
+    return rows;
+  }, [activeSprintOpening, isActiveSprintSubmitted, submissions]);
+
+  const storedAuth = useMemo<StoredAuthRecord | null>(
+    () => readStoredAuth(),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [authRevision],
+  );
+
+  const candidateId = useMemo(() => {
+    const rawId =
+      storedAuth?.candidateId || storedAuth?.id || storedAuth?.memberId || '';
+    return rawId.trim() || 'Pending ID';
+  }, [storedAuth]);
 
   const [selectedTracks, setSelectedTracks] = useState<string[]>(() =>
-    getCandidateTracks(storedAuth?.track || 'Backend Engineering'),
+    getCandidateTracks(storedAuth?.track || ''),
   );
 
-  const [profileName, setProfileName] = useState(defaultFullName);
+  const [profileName, setProfileName] = useState(
+    () => storedAuth?.name?.trim() || 'Candidate',
+  );
   const [profileEmail, setProfileEmail] = useState(
-    storedAuth?.email || 'Amaraokafor@gmail.com',
+    () => storedAuth?.email?.trim() || '',
   );
   const [profileTrack, setProfileTrack] = useState(
-    () => selectedTracks[0] || 'Backend Engineering',
+    () => selectedTracks[0] || storedAuth?.track?.trim() || '',
   );
   const [profileLocation, setProfileLocation] = useState<string>(() => {
     if (
@@ -1045,6 +1014,20 @@ export function CandidateDashboard() {
     return LOCATION_TIMEZONE_OPTIONS[0];
   });
 
+  useEffect(() => {
+    if (!storedAuth) return;
+    if (storedAuth.name?.trim()) setProfileName(storedAuth.name.trim());
+    if (storedAuth.email?.trim()) setProfileEmail(storedAuth.email.trim());
+    if (
+      storedAuth.location &&
+      (LOCATION_TIMEZONE_OPTIONS as readonly string[]).includes(
+        storedAuth.location,
+      )
+    ) {
+      setProfileLocation(storedAuth.location);
+    }
+  }, [storedAuth]);
+
   const demonstratedSkills = useMemo<string[]>(() => {
     return Array.isArray(storedAuth?.demonstratedSkills)
       ? storedAuth.demonstratedSkills
@@ -1055,17 +1038,17 @@ export function CandidateDashboard() {
     const cleaned = profileName.trim().split(/[\s.@]/)[0];
     return cleaned
       ? cleaned.charAt(0).toUpperCase() + cleaned.slice(1)
-      : 'Amara';
+      : 'Candidate';
   }, [profileName]);
 
   const avatarInitials = useMemo(() => getInitials(profileName), [profileName]);
 
   const sidebarLocationLabel = useMemo(() => {
-    const cityPart = profileLocation.split(',')[0]?.trim() || 'Lagos';
+    const cityPart = profileLocation.split(',')[0]?.trim() || 'Local';
     const shortTrack =
       selectedTracks.length > 1
         ? `${selectedTracks.length} tracks`
-        : (selectedTracks[0] || profileTrack).split(' ')[0];
+        : (selectedTracks[0] || profileTrack).split(' ')[0] || 'Track';
     return `${shortTrack} · ${cityPart}`;
   }, [selectedTracks, profileTrack, profileLocation]);
 
@@ -1073,9 +1056,10 @@ export function CandidateDashboard() {
     resolveNavFromLocation(location.pathname, reportId, locationState),
   );
 
-  const [selectedReportId, setSelectedReportId] = useState<string>(
-    reportId && FEEDBACK_REPORTS[reportId] ? reportId : '',
-  );
+  const [selectedReportId, setSelectedReportId] = useState<string>(() => {
+    if (reportId && feedbackReportsMap[reportId]) return reportId;
+    return reportList[0]?.id ?? '';
+  });
   const [assessmentFilter, setAssessmentFilter] =
     useState<AssessmentFilter>('All');
   const [inspectedSubmission, setInspectedSubmission] =
@@ -1083,6 +1067,7 @@ export function CandidateDashboard() {
   const [selectedTrack, setSelectedTrack] = useState<TrackFilter>('All roles');
   const [searchQuery, setSearchQuery] = useState('');
   const [historySearch, setHistorySearch] = useState('');
+  const [explanationDraft, setExplanationDraft] = useState('');
 
   const initialTimerState = useMemo(() => {
     const sid = getStartedSprintId();
@@ -1095,10 +1080,11 @@ export function CandidateDashboard() {
   const [timerRunning, setTimerRunning] = useState<boolean>(
     initialTimerState.isTicking,
   );
-  const [selectedItem, setSelectedItem] = useState<AssessmentHistoryItem | null>(
+  const [selectedItem, setSelectedItem] =
+    useState<AssessmentHistoryItem | null>(null);
+  const [inspectingJob, setInspectingJob] = useState<JobOpeningItem | null>(
     null,
   );
-  const [inspectingJob, setInspectingJob] = useState<JobOpeningItem | null>(null);
   const [bannerMessage, setBannerMessage] = useState<string | null>(
     () => locationState?.workspaceBlockedNotice || null,
   );
@@ -1117,9 +1103,9 @@ export function CandidateDashboard() {
           'vettedsprint_auth',
           JSON.stringify({
             ...(storedAuth ?? {}),
-            name: nextName.trim() || 'Amara Okafor',
-            email: nextEmail.trim() || 'Amaraokafor@gmail.com',
-            track: savedTracks[0] || nextTrack.trim() || 'Backend Engineering',
+            name: nextName.trim(),
+            email: nextEmail.trim(),
+            track: savedTracks[0] || nextTrack.trim() || '',
             tracks: savedTracks,
             demonstratedSkills,
             location: nextLocation,
@@ -1144,18 +1130,59 @@ export function CandidateDashboard() {
     setTimerRunning(Boolean(nextSprintId) && timerSnapshot.isTicking);
   }, []);
 
+  const {
+    exitCount: telemetryExitCount,
+    pasteCount: telemetryPasteCount,
+    elapsedSeconds: telemetryElapsedSeconds,
+    resetTelemetry,
+    getTelemetrySnapshot,
+  } = useAssessmentTelemetry({
+    enabled: hasStartedAssessment,
+    sprintId: activeSprintId,
+    exitDebounceMs: 800,
+  });
+
   const beginSprintSession = useCallback(
-    (sprintId: string) => {
+    (jobOrSprintId: JobOpeningItem | string) => {
+      const targetJob =
+        typeof jobOrSprintId === 'string'
+          ? allJobOpenings.find(
+              (j) => j.sprintId === jobOrSprintId || j.id === jobOrSprintId,
+            )
+          : jobOrSprintId;
+
+      const fallbackId =
+        typeof jobOrSprintId === 'string' ? jobOrSprintId : jobOrSprintId.id;
+      const fallbackSprintId =
+        typeof jobOrSprintId === 'string' ? undefined : jobOrSprintId.sprintId;
+
+      const sprintId = targetJob
+        ? prepareCandidateSprintLaunch({
+            id: targetJob.id,
+            sprintId: targetJob.sprintId,
+          })
+        : prepareCandidateSprintLaunch({
+            id: fallbackId,
+            sprintId: fallbackSprintId,
+          });
+
       setStartedSprint(sprintId);
+      setExplanationDraft('');
+      resetTelemetry();
+      try {
+        sessionStorage.removeItem(`vettedsprint_telemetry_${sprintId}`);
+      } catch {
+        // ignore storage errors
+      }
       setSubmittedSprintIds((prev) => prev.filter((id) => id !== sprintId));
       setActiveSprintId(sprintId);
       setElapsedSeconds(0);
       setTimerRunning(true);
-      navigate(`/candidate/workspace/${sprintId}`, {
+      navigate(`/candidate/workspace/${encodeURIComponent(sprintId)}`, {
         state: { readOnly: false },
       });
     },
-    [navigate],
+    [allJobOpenings, navigate, resetTelemetry],
   );
 
   useEffect(() => {
@@ -1165,14 +1192,15 @@ export function CandidateDashboard() {
       locationState,
     );
     setActiveNav(resolved);
-    if (reportId && FEEDBACK_REPORTS[reportId]) {
+    if (reportId && feedbackReportsMap[reportId]) {
       setSelectedReportId(reportId);
-    } else {
-      setSelectedReportId('');
+    } else if (!selectedReportId && reportList[0]) {
+      setSelectedReportId(reportList[0].id);
     }
     if (locationState?.workspaceBlockedNotice) {
       setBannerMessage(locationState.workspaceBlockedNotice);
     }
+    setEmployerJobsRevision((prev) => prev + 1);
     syncSprintSession();
   }, [
     location.key,
@@ -1180,6 +1208,9 @@ export function CandidateDashboard() {
     reportId,
     locationState,
     syncSprintSession,
+    feedbackReportsMap,
+    reportList,
+    selectedReportId,
   ]);
 
   useEffect(() => {
@@ -1237,15 +1268,23 @@ export function CandidateDashboard() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [inspectedSubmission, selectedItem]);
 
-  const candidateTrackJobs = useMemo(
-    () =>
-      JOB_OPENINGS.filter(
-        (job) =>
-          selectedTracks.includes(job.trackLabel) ||
-          selectedTracks.includes(job.track),
-      ),
-    [selectedTracks],
-  );
+  const candidateTrackJobs = useMemo(() => {
+    if (selectedTracks.length === 0) return allJobOpenings;
+
+    const normalizedSelected = new Set(
+      selectedTracks.map((t) => normalizeTrackFilter(t)),
+    );
+
+    const matched = allJobOpenings.filter(
+      (job) =>
+        selectedTracks.includes(job.trackLabel) ||
+        selectedTracks.includes(job.track) ||
+        normalizedSelected.has(job.track) ||
+        job.track === 'General',
+    );
+
+    return matched.length > 0 ? matched : allJobOpenings;
+  }, [allJobOpenings, selectedTracks]);
 
   const availableTrackFilters = useMemo<TrackFilter[]>(() => {
     return TRACK_FILTERS.filter((filter) => {
@@ -1265,7 +1304,7 @@ export function CandidateDashboard() {
       const next = exists
         ? prev.filter((t) => t !== trackLabel)
         : [...prev, trackLabel];
-      const nextPrimary = next[0] || 'Backend Engineering';
+      const nextPrimary = next[0] || '';
       setProfileTrack(nextPrimary);
       setSelectedTrack('All roles');
       setInspectingJob(null);
@@ -1281,37 +1320,37 @@ export function CandidateDashboard() {
   }
 
   const activeReport = selectedReportId
-    ? FEEDBACK_REPORTS[selectedReportId] ?? null
+    ? (feedbackReportsMap[selectedReportId] ?? null)
     : null;
 
-  const filterCounts = useMemo(
+  const filterCounts = useMemo<Record<AssessmentFilter, number>>(
     () => ({
-      All: ASSESSMENT_ITEMS.length,
-      'In Progress': ASSESSMENT_ITEMS.filter((a) => a.status === 'In Progress')
+      All: assessmentItems.length,
+      'In Progress': assessmentItems.filter((a) => a.status === 'In Progress')
         .length,
-      'In Review': ASSESSMENT_ITEMS.filter((a) => a.status === 'In Review')
+      'In Review': assessmentItems.filter((a) => a.status === 'In Review')
         .length,
-      Verified: ASSESSMENT_ITEMS.filter((a) => a.status === 'Verified').length,
+      Verified: assessmentItems.filter((a) => a.status === 'Verified').length,
     }),
-    [],
+    [assessmentItems],
   );
 
   const visibleAssessments = useMemo(() => {
-    if (assessmentFilter === 'All') return ASSESSMENT_ITEMS;
-    return ASSESSMENT_ITEMS.filter((a) => a.status === assessmentFilter);
-  }, [assessmentFilter]);
+    if (assessmentFilter === 'All') return assessmentItems;
+    return assessmentItems.filter((a) => a.status === assessmentFilter);
+  }, [assessmentFilter, assessmentItems]);
 
   const filteredHistory = useMemo(() => {
     const q = historySearch.trim().toLowerCase();
-    if (!q) return ASSESSMENT_HISTORY;
-    return ASSESSMENT_HISTORY.filter(
+    if (!q) return assessmentHistory;
+    return assessmentHistory.filter(
       (item) =>
         item.title.toLowerCase().includes(q) ||
         item.track.toLowerCase().includes(q) ||
         item.status.toLowerCase().includes(q) ||
         item.versionAndDate.toLowerCase().includes(q),
     );
-  }, [historySearch]);
+  }, [assessmentHistory, historySearch]);
 
   const filteredJobs = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -1358,7 +1397,7 @@ export function CandidateDashboard() {
       return;
     }
 
-    navigate(`/candidate/workspace/${sprintId}`, {
+    navigate(`/candidate/workspace/${encodeURIComponent(sprintId)}`, {
       state: {
         readOnly: isReadOnly,
         submissionId: options?.submissionId ?? null,
@@ -1366,22 +1405,11 @@ export function CandidateDashboard() {
     });
   }
 
-  function handleCompleteSprintSubmission() {
-    if (!activeSprintId) return;
-    setTimerRunning(false);
-    markSprintSubmittedInStorage(activeSprintId, elapsedSeconds);
-    setSubmittedSprintIds(getSubmittedSprintIds());
-    setActiveSprintId(null);
-    setBannerMessage(
-      `Sprint submitted at ${formatTimer(elapsedSeconds)}. Timer stopped.`,
-    );
-  }
-
   function openReport(nextReportId: string) {
     setSelectedReportId(nextReportId);
     setActiveNav('feedback-report');
-    if (nextReportId && FEEDBACK_REPORTS[nextReportId]) {
-      navigate(`/candidate/reports/${nextReportId}`, {
+    if (nextReportId && feedbackReportsMap[nextReportId]) {
+      navigate(`/candidate/reports/${encodeURIComponent(nextReportId)}`, {
         state: { section: 'feedback-report', activeTab: 'feedback-report' },
       });
     } else {
@@ -1389,6 +1417,59 @@ export function CandidateDashboard() {
         state: { section: 'feedback-report', activeTab: 'feedback-report' },
       });
     }
+  }
+
+  function handleCompleteSprintSubmission() {
+    if (!activeSprintId) return;
+    const telemetrySnapshot = getTelemetrySnapshot();
+    const submissionId = `sub-${activeSprintId}-${Date.now()}`;
+    const submissionReportId = `report-${activeSprintId}-${Date.now()}`;
+    const totalDeliverables = activeSprintOpening?.starterResources.length || 1;
+    const completedDeliverables = explanationDraft.trim()
+      ? totalDeliverables
+      : Math.max(1, totalDeliverables - 1);
+
+    setTimerRunning(false);
+    markSprintSubmittedInStorage(activeSprintId, elapsedSeconds);
+    saveSprintSubmission({
+      submissionId,
+      sprintId: activeSprintId,
+      reportId: submissionReportId,
+      roleTitle: activeSprintOpening?.title || activeSprintId,
+      trackLabel: activeSprintOpening?.trackLabel || profileTrack || 'General',
+      submittedAt: new Date().toISOString(),
+      elapsedSeconds,
+      completedDeliverables,
+      totalDeliverables,
+      files: [],
+      approachExplanation: explanationDraft.trim() || undefined,
+    });
+
+    try {
+      sessionStorage.setItem(
+        `vettedsprint_telemetry_${activeSprintId}`,
+        JSON.stringify(telemetrySnapshot),
+      );
+      sessionStorage.setItem(
+        'vettedsprint_latest_telemetry',
+        JSON.stringify(telemetrySnapshot),
+      );
+      if (explanationDraft.trim()) {
+        sessionStorage.setItem(
+          `vettedsprint_explanation_${activeSprintId}`,
+          explanationDraft,
+        );
+      }
+    } catch {
+      // ignore storage errors
+    }
+
+    setSubmittedSprintIds(getSubmittedSprintIds());
+    setActiveSprintId(null);
+    setSelectedReportId(submissionReportId);
+    setBannerMessage(
+      `Sprint submitted at ${formatTimer(elapsedSeconds)}. Timer stopped.`,
+    );
   }
 
   function handleDownloadSummary() {
@@ -1449,8 +1530,9 @@ export function CandidateDashboard() {
 
     if (id === 'feedback-report') {
       setActiveNav('feedback-report');
-      if (selectedReportId && FEEDBACK_REPORTS[selectedReportId]) {
-        navigate(`/candidate/reports/${selectedReportId}`, {
+      const targetId = selectedReportId || reportList[0]?.id || '';
+      if (targetId && feedbackReportsMap[targetId]) {
+        navigate(`/candidate/reports/${encodeURIComponent(targetId)}`, {
           state: { section: 'feedback-report', activeTab: 'feedback-report' },
         });
       } else {
@@ -1488,10 +1570,6 @@ export function CandidateDashboard() {
     setInspectedSubmission(item);
   }
 
-  function handleBeginAssessment(sprintId: string) {
-    beginSprintSession(sprintId);
-  }
-
   function handleLogout() {
     try {
       localStorage.removeItem('vettedsprint_auth');
@@ -1504,9 +1582,16 @@ export function CandidateDashboard() {
       sessionStorage.removeItem('vettedsprint_submitted_sprints');
       sessionStorage.removeItem('vettedsprint_elapsed_seconds');
       sessionStorage.removeItem('vettedsprint_timer_started_at');
+      sessionStorage.removeItem('vettedsprint_latest_telemetry');
+      if (activeSprintId) {
+        sessionStorage.removeItem(`vettedsprint_telemetry_${activeSprintId}`);
+        sessionStorage.removeItem(`vettedsprint_explanation_${activeSprintId}`);
+      }
     } catch {
       // ignore storage errors
     }
+    resetTelemetry();
+    setExplanationDraft('');
     setActiveSprintId(null);
     setSubmittedSprintIds([]);
     setElapsedSeconds(0);
@@ -1525,8 +1610,7 @@ export function CandidateDashboard() {
   const pageSubtitle = useMemo(() => {
     if (activeNav === 'assessments')
       return 'Track your active in-platform sprints, pending assessor reviews, and verified feedback reports.';
-    if (activeNav === 'workspace')
-      return 'Track-specific workspace environment.';
+    if (activeNav === 'workspace') return 'Track-specific workspace environment.';
     if (activeNav === 'feedback-report')
       return 'Detailed skill evaluation, rubric breakdown, and submitted work.';
     if (activeNav === 'profile')
@@ -1537,7 +1621,9 @@ export function CandidateDashboard() {
   const trackBadgeText =
     selectedTracks.length > 1
       ? `${selectedTracks.length} tracks`
-      : `${(selectedTracks[0] || 'Backend').split(' ')[0]} track`;
+      : selectedTracks[0]
+        ? `${selectedTracks[0].split(' ')[0]} track`
+        : 'No track selected';
 
   const scoreRingAngle = activeReport
     ? Math.round((activeReport.overallScore / 100) * 360)
@@ -1547,9 +1633,13 @@ export function CandidateDashboard() {
     ? inspectedSubmission.status !== 'In Progress'
     : false;
 
-  const completedAssessmentsTotal =
-    ASSESSMENT_HISTORY.filter((item) => item.status === 'Verified').length +
-    submittedSprintIds.length;
+  const completedAssessmentsTotal = Math.max(
+    assessmentHistory.filter((item) => item.status === 'Verified').length +
+      submittedSprintIds.length,
+    submissions.length,
+  );
+
+  const latestVerifiedScore = reportList[0]?.overallScore ?? null;
 
   return (
     <div className="flex min-h-screen bg-[#F4F8F7] text-[#0F172A]">
@@ -1697,11 +1787,15 @@ export function CandidateDashboard() {
                   <p className="text-xs font-semibold text-slate-700">
                     Latest verified score
                   </p>
-                  <p className="mt-2 text-2xl font-bold text-slate-400">
-                    --/100
+                  <p className="mt-2 text-2xl font-bold text-[#0B7B71]">
+                    {latestVerifiedScore !== null
+                      ? `${latestVerifiedScore}/100`
+                      : '--/100'}
                   </p>
                   <p className="mt-1.5 text-[11px] text-slate-600">
-                    Awaiting first verified sprint
+                    {latestVerifiedScore !== null
+                      ? 'Based on latest workspace submission'
+                      : 'Awaiting first verified sprint'}
                   </p>
                 </div>
 
@@ -1739,19 +1833,34 @@ export function CandidateDashboard() {
                         {activeSprintOpening.title} ·{' '}
                         {activeSprintOpening.companyAndLocation}
                       </p>
+                      <p className="mt-1.5 text-[11px] font-medium text-slate-600">
+                        Telemetry active · Session{' '}
+                        {formatTimer(telemetryElapsedSeconds)} ·{' '}
+                        {telemetryExitCount} exits · {telemetryPasteCount}{' '}
+                        pastes
+                      </p>
                     </div>
 
-                    <button
-                      type="button"
-                      onClick={() =>
-                        openWorkspaceForItem(activeSprintOpening.sprintId, {
-                          readOnly: false,
-                        })
-                      }
-                      className="rounded-[6px] bg-[#0B7B71] px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-[#09645C]"
-                    >
-                      Resume sprint
-                    </button>
+                    <div className="flex flex-wrap items-center gap-2.5">
+                      <button
+                        type="button"
+                        onClick={handleCompleteSprintSubmission}
+                        className="rounded-[6px] border border-[#0B7B71] bg-white px-3.5 py-2 text-xs font-semibold text-[#0B7B71] transition-colors hover:bg-[#E6F4F2]"
+                      >
+                        Complete &amp; submit
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          openWorkspaceForItem(activeSprintOpening.sprintId, {
+                            readOnly: false,
+                          })
+                        }
+                        className="rounded-[6px] bg-[#0B7B71] px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-[#09645C]"
+                      >
+                        Resume sprint
+                      </button>
+                    </div>
                   </div>
                 </section>
               ) : (
@@ -1975,8 +2084,11 @@ export function CandidateDashboard() {
                   {filteredJobs.length === 0 ? (
                     <div className="rounded-xl border border-slate-200/80 bg-white p-8 text-center">
                       <p className="text-xs font-bold text-[#0F172A]">
-                        No roles match your current filter in{' '}
-                        {selectedTracks.join(', ')}.
+                        No open employer roles match your current filter
+                        {selectedTracks.length > 0
+                          ? ` in ${selectedTracks.join(', ')}`
+                          : ''}
+                        .
                       </p>
                       <button
                         type="button"
@@ -2086,9 +2198,7 @@ export function CandidateDashboard() {
 
                       <button
                         type="button"
-                        onClick={() =>
-                          handleBeginAssessment(inspectingJob.sprintId)
-                        }
+                        onClick={() => beginSprintSession(inspectingJob)}
                         className="inline-flex items-center gap-1.5 rounded-[6px] bg-[#0B7B71] px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-[#09645C]"
                       >
                         <Play className="h-3 w-3 fill-current" />
@@ -2274,6 +2384,12 @@ export function CandidateDashboard() {
                           </h2>
                           <p className="mt-0.5 text-[11px] text-slate-600">
                             {item.metaLine}
+                            {hasStartedAssessment &&
+                            activeSprintId === item.sprintId
+                              ? ` · Active session: ${formatTimer(
+                                  telemetryElapsedSeconds,
+                                )} · ${telemetryExitCount} exits · ${telemetryPasteCount} pastes`
+                              : ''}
                           </p>
                         </div>
 
@@ -2301,7 +2417,7 @@ export function CandidateDashboard() {
                     'Openings > Sprint > Submitted > Feedback Report'}
                 </p>
 
-                {REPORT_LIST.length > 0 && (
+                {reportList.length > 0 && (
                   <div className="flex items-center gap-2 text-xs">
                     <span className="text-[11px] font-medium text-slate-600">
                       Previous reports:
@@ -2313,7 +2429,7 @@ export function CandidateDashboard() {
                         onChange={(e) => openReport(e.target.value)}
                         className="appearance-none rounded-[6px] border border-slate-200/90 bg-white py-1.5 pr-7 pl-3 text-[11px] font-medium text-[#0F172A] focus:border-[#0B7B71] focus:outline-none"
                       >
-                        {REPORT_LIST.map((r) => (
+                        {reportList.map((r) => (
                           <option key={r.id} value={r.id}>
                             {r.dropdownLabel}
                           </option>
@@ -2342,7 +2458,6 @@ export function CandidateDashboard() {
                       submit a sprint and receive assessor feedback, your
                       detailed rubric breakdown will appear here.
                     </p>
-
                     <button
                       type="button"
                       onClick={() => handleNavClick('job-openings')}
@@ -2525,13 +2640,16 @@ export function CandidateDashboard() {
 
                     <div className="mt-1">
                       <span className="inline-block rounded-full bg-[#F1F5F9] px-2.5 py-0.5 text-[10px] font-semibold text-slate-700">
-                        ID: Candidate #VS-0001
+                        ID: {candidateId}
                       </span>
                     </div>
 
                     <p className="mt-1.5 text-[11px] text-slate-600">
-                      {profileLocation} · {selectedTracks.join(', ')} · Open to
-                      remote EMEA &amp; global roles
+                      {profileLocation}
+                      {selectedTracks.length > 0
+                        ? ` · ${selectedTracks.join(', ')}`
+                        : ''}{' '}
+                      · Open to remote EMEA &amp; global roles
                     </p>
                   </div>
                 </div>
@@ -2545,11 +2663,11 @@ export function CandidateDashboard() {
                         Verified micro-sprints
                       </h3>
                       <span className="text-[11px] font-medium text-slate-600">
-                        {VERIFIED_MICRO_SPRINTS.length} completed
+                        {verifiedMicroSprints.length} completed
                       </span>
                     </div>
 
-                    {VERIFIED_MICRO_SPRINTS.length === 0 ? (
+                    {verifiedMicroSprints.length === 0 ? (
                       <div className="mt-3.5 rounded-lg border border-dashed border-slate-200 bg-[#FAFBFB] px-4 py-6 text-center">
                         <p className="text-xs font-semibold text-[#0F172A]">
                           No verified micro-sprints yet
@@ -2561,7 +2679,7 @@ export function CandidateDashboard() {
                       </div>
                     ) : (
                       <div className="mt-3.5 space-y-2.5">
-                        {VERIFIED_MICRO_SPRINTS.map((sprint) => (
+                        {verifiedMicroSprints.map((sprint) => (
                           <button
                             key={sprint.id}
                             type="button"
@@ -2748,44 +2866,29 @@ export function CandidateDashboard() {
                     >
                       Location &amp; timezone
                     </label>
-                    <div className="relative mt-1">
-                      <select
-                        id="candidate-location"
-                        value={profileLocation}
-                        onChange={(e) => {
-                          const nextLocation = e.target.value;
-                          setProfileLocation(nextLocation);
-                          persistProfileState(
-                            profileName,
-                            profileEmail,
-                            profileTrack,
-                            selectedTracks,
-                            nextLocation,
-                          );
-                        }}
-                        className="w-full appearance-none rounded-[6px] border border-slate-200 bg-white py-2 pr-8 pl-3 text-xs text-[#0F172A] focus:border-[#0B7B71] focus:outline-none"
-                      >
-                        {LOCATION_TIMEZONE_OPTIONS.map((option) => (
-                          <option key={option} value={option}>
-                            {option}
-                          </option>
-                        ))}
-                      </select>
-                      <ChevronDown className="pointer-events-none absolute top-1/2 right-2.5 h-3.5 w-3.5 -translate-y-1/2 text-slate-500" />
-                    </div>
+                    <select
+                      id="candidate-location"
+                      value={profileLocation}
+                      onChange={(e) => {
+                        const nextLocation = e.target.value;
+                        setProfileLocation(nextLocation);
+                        persistProfileState(
+                          profileName,
+                          profileEmail,
+                          profileTrack,
+                          selectedTracks,
+                          nextLocation,
+                        );
+                      }}
+                      className="mt-1 w-full rounded-[6px] border border-slate-200 bg-white px-3 py-2 text-xs text-[#0F172A] focus:border-[#0B7B71] focus:outline-none"
+                    >
+                      {LOCATION_TIMEZONE_OPTIONS.map((opt) => (
+                        <option key={opt} value={opt}>
+                          {opt}
+                        </option>
+                      ))}
+                    </select>
                   </div>
-
-                  {hasStartedAssessment && !isActiveSprintSubmitted && (
-                    <div className="pt-1">
-                      <button
-                        type="button"
-                        onClick={handleCompleteSprintSubmission}
-                        className="w-full rounded-[6px] border border-slate-200 bg-[#F8FAFC] px-3 py-1.5 text-[11px] font-semibold text-slate-700 hover:bg-slate-100"
-                      >
-                        Mark current sprint as submitted
-                      </button>
-                    </div>
-                  )}
                 </div>
               </div>
             </div>

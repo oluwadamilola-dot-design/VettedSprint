@@ -1,4 +1,11 @@
-import { useEffect, useState, type FormEvent } from 'react';
+import {
+  useEffect,
+  useRef,
+  useState,
+  type ClipboardEvent,
+  type FormEvent,
+  type KeyboardEvent,
+} from 'react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
 import {
   AlertCircle,
@@ -20,14 +27,17 @@ import {
   forgotPassword,
   loginAccount,
   registerAccount,
+  resendVerificationOtp,
   resetAccountPassword,
   setAccessToken,
   setRefreshToken,
+  verifyEmailOtp,
 } from '../../services/authApi';
 import { AuthApiError } from '../../types/auth';
 
 type EmployerAuthMode =
   | 'signup'
+  | 'verify-email'
   | 'login'
   | 'forgot-password'
   | 'reset-password';
@@ -40,14 +50,128 @@ type ExtendedEmployerUser = NonNullable<AuthResponse['user']> & {
   industry?: string;
 };
 
+interface PendingSignupSession {
+  name: string;
+  org: string;
+  email: string;
+  industry: string;
+  token?: string;
+  refresh?: string;
+}
+
+const OTP_LENGTH = 6;
+const VERIFIED_EMPLOYER_EMAILS_KEY = 'vettedsprint_verified_employer_emails';
+const EMPLOYER_PROFILES_BY_ID_KEY = 'vettedsprint_employer_profiles_by_id';
+const ACTIVE_EMPLOYER_ID_KEY = 'vettedsprint_active_employer_id';
+
 const EMPLOYER_HERO_IMAGE_URL =
   'https://images.unsplash.com/photo-1522071820081-009f0129c71c?auto=format&fit=crop&w=1200&q=80';
 
+function normalizeEmail(email: string | null | undefined): string {
+  return (email ?? '').trim().toLowerCase();
+}
+
+function markVerifiedEmployerEmail(email: string): void {
+  const key = normalizeEmail(email);
+  if (!key || typeof window === 'undefined') return;
+  try {
+    const raw = localStorage.getItem(VERIFIED_EMPLOYER_EMAILS_KEY);
+    const map = raw ? (JSON.parse(raw) as Record<string, boolean>) : {};
+    map[key] = true;
+    localStorage.setItem(VERIFIED_EMPLOYER_EMAILS_KEY, JSON.stringify(map));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function isEmployerEmailMarkedVerified(email: string | null | undefined): boolean {
+  const key = normalizeEmail(email);
+  if (!key || typeof window === 'undefined') return false;
+  try {
+    const raw = localStorage.getItem(VERIFIED_EMPLOYER_EMAILS_KEY);
+    if (raw) {
+      const map = JSON.parse(raw) as Record<string, boolean>;
+      if (map[key] === true) return true;
+    }
+
+    const authRaw = localStorage.getItem('vettedsprint_employer_auth');
+    if (authRaw) {
+      const auth = JSON.parse(authRaw) as {
+        workEmail?: string;
+        emailVerified?: boolean;
+      };
+      if (
+        normalizeEmail(auth.workEmail) === key &&
+        auth.emailVerified === true
+      ) {
+        return true;
+      }
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return false;
+}
+
+function syncEmployerProfileStore(params: {
+  email: string;
+  contactName: string;
+  companyName: string;
+  industry: string;
+}) {
+  const key = normalizeEmail(params.email);
+  if (!key || typeof window === 'undefined') return;
+  try {
+    localStorage.setItem(ACTIVE_EMPLOYER_ID_KEY, key);
+
+    const raw = localStorage.getItem(EMPLOYER_PROFILES_BY_ID_KEY);
+    const map = raw
+      ? (JSON.parse(raw) as Record<string, Record<string, unknown>>)
+      : {};
+    const existing = map[key] ?? {};
+
+    map[key] = {
+      ...existing,
+      id: key,
+      email: key,
+      fullName: params.contactName || existing.fullName || '',
+      contactName: params.contactName || existing.contactName || '',
+      companyName:
+        params.companyName ||
+        (existing.companyName as string | undefined) ||
+        '',
+      industry:
+        params.industry || (existing.industry as string | undefined) || '',
+      emailVerified: true,
+      isVerified: true,
+    };
+
+    localStorage.setItem(EMPLOYER_PROFILES_BY_ID_KEY, JSON.stringify(map));
+  } catch {
+    // ignore storage errors
+  }
+}
+
 function resolveMode(pathname: string): EmployerAuthMode {
+  if (pathname.startsWith('/employer/verify-email')) return 'verify-email';
   if (pathname.startsWith('/employer/signup')) return 'signup';
   if (pathname.startsWith('/employer/forgot-password')) return 'forgot-password';
   if (pathname.startsWith('/employer/reset-password')) return 'reset-password';
   return 'login';
+}
+
+function isUnverifiedEmailError(err: unknown): boolean {
+  if (!(err instanceof AuthApiError)) return false;
+  const code = (err.code || '').toUpperCase();
+  const msg = err.message.toLowerCase();
+  return (
+    err.status === 403 ||
+    code === 'EMAIL_NOT_VERIFIED' ||
+    code === 'UNVERIFIED_EMAIL' ||
+    code === 'ACCOUNT_NOT_VERIFIED' ||
+    msg.includes('not verified') ||
+    msg.includes('verify your email')
+  );
 }
 
 export function EmployerAuthPage() {
@@ -70,15 +194,27 @@ export function EmployerAuthPage() {
   const [acceptedTerms, setAcceptedTerms] = useState(false);
   const [rememberMe, setRememberMe] = useState(true);
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [isResending, setIsResending] = useState(false);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
+  const [infoBanner, setInfoBanner] = useState<string | null>(null);
   const [resetEmailSent, setResetEmailSent] = useState(false);
 
+  const [otpDigits, setOtpDigits] = useState<string[]>(() =>
+    Array(OTP_LENGTH).fill(''),
+  );
+  const otpRefs = useRef<Array<HTMLInputElement | null>>([]);
+  const [pendingSignup, setPendingSignup] =
+    useState<PendingSignupSession | null>(null);
+
   useEffect(() => {
-    setMode(resolveMode(location.pathname));
+    const nextMode = resolveMode(location.pathname);
+    setMode(nextMode);
     setErrorBanner(null);
+    setInfoBanner(null);
     setResetEmailSent(false);
     setShowPassword(false);
     setShowConfirmPassword(false);
+    setConfirmPassword('');
 
     const searchParams = new URLSearchParams(location.search);
     const queryEmail = searchParams.get('email');
@@ -89,17 +225,67 @@ export function EmployerAuthPage() {
     if (queryCode) {
       setResetCode(queryCode);
     }
-  }, [location.pathname, location.search]);
 
-  function handleAuthError(err: unknown) {
+    if (nextMode === 'verify-email') {
+      const candidateEmail = normalizeEmail(queryEmail || workEmail);
+      if (candidateEmail && isEmployerEmailMarkedVerified(candidateEmail)) {
+        navigate('/employer/login', { replace: true });
+      }
+    }
+  }, [location.pathname, location.search, navigate, workEmail]);
+
+  function handleAuthError(
+    err: unknown,
+    options?: {
+      openVerificationOnUnverified?: boolean;
+      emailForVerify?: string;
+    },
+  ) {
     if (err instanceof AuthApiError) {
       if (err.status === 429 || err.code === 'AUTH_RATE_LIMIT_EXCEEDED') {
-        setErrorBanner(
-          'Too many attempts. Please wait a moment and try again.',
-        );
+        setErrorBanner('Too many attempts. Please wait a moment and try again.');
         return;
       }
+
+      if (options?.openVerificationOnUnverified && isUnverifiedEmailError(err)) {
+        const targetEmail = normalizeEmail(
+          options.emailForVerify || pendingSignup?.email || workEmail,
+        );
+
+        if (isEmployerEmailMarkedVerified(targetEmail)) {
+          setErrorBanner(
+            'Unable to sign in right now. Please check your credentials or reset your password.',
+          );
+          return;
+        }
+
+        setPendingSignup((prev) => ({
+          name: prev?.name || fullName.trim() || targetEmail.split('@')[0] || '',
+          org: prev?.org || companyName.trim(),
+          email: targetEmail,
+          industry: prev?.industry || industry.trim(),
+          token: prev?.token,
+          refresh: prev?.refresh,
+        }));
+        setWorkEmail(targetEmail);
+        setOtpDigits(Array(OTP_LENGTH).fill(''));
+        setErrorBanner(null);
+        setInfoBanner(
+          'Your email is not verified yet. Enter the 6-digit code sent to your inbox.',
+        );
+        setMode('verify-email');
+        requestAnimationFrame(() => otpRefs.current[0]?.focus());
+        return;
+      }
+
       setErrorBanner(err.message);
+      return;
+    }
+
+    if (err instanceof TypeError) {
+      setErrorBanner(
+        'Request blocked or unreachable (likely CORS or API base URL). Check DevTools -> Network.',
+      );
       return;
     }
 
@@ -116,7 +302,7 @@ export function EmployerAuthPage() {
     token?: string,
     refresh?: string,
   ) {
-    const cleanEmail = emailLabel.trim().toLowerCase();
+    const cleanEmail = normalizeEmail(emailLabel);
     const cleanName =
       nameLabel.trim() || (cleanEmail ? cleanEmail.split('@')[0] : '');
     const cleanOrg = orgLabel.trim();
@@ -129,6 +315,13 @@ export function EmployerAuthPage() {
       if (refresh) {
         setRefreshToken(refresh);
       }
+      markVerifiedEmployerEmail(cleanEmail);
+      syncEmployerProfileStore({
+        email: cleanEmail,
+        contactName: cleanName,
+        companyName: cleanOrg,
+        industry: cleanIndustry,
+      });
       localStorage.setItem(
         'vettedsprint_employer_auth',
         JSON.stringify({
@@ -137,6 +330,7 @@ export function EmployerAuthPage() {
           industry: cleanIndustry,
           contactName: cleanName,
           role: 'employer',
+          emailVerified: true,
           ...(cleanOrg ? { location: `${cleanName} · ${cleanOrg}` } : {}),
           rememberMe,
           authenticatedAt: new Date().toISOString(),
@@ -147,7 +341,7 @@ export function EmployerAuthPage() {
     }
 
     loginAs('employer', cleanName || 'Employer');
-    navigate('/employer/pool');
+    navigate('/employer/pool', { replace: true });
   }
 
   function resolveEmployerFields(
@@ -190,10 +384,176 @@ export function EmployerAuthPage() {
     };
   }
 
+  async function verifyOtpCode(code: string) {
+    if (code.length !== OTP_LENGTH || isSubmitting) return;
+    const targetEmail = normalizeEmail(pendingSignup?.email || workEmail);
+    if (!targetEmail) {
+      setErrorBanner('Missing work email for verification. Please sign up again.');
+      return;
+    }
+    if (!password) {
+      setErrorBanner(
+        'Please re-enter your password on the sign-in screen to complete verification.',
+      );
+      return;
+    }
+
+    setErrorBanner(null);
+    setInfoBanner(null);
+    setIsSubmitting(true);
+
+    try {
+      const verifyRes = await verifyEmailOtp({
+        email: targetEmail,
+        code,
+        password,
+      });
+      markVerifiedEmployerEmail(targetEmail);
+
+      const verifiedFields = resolveEmployerFields(
+        verifyRes,
+        pendingSignup?.name || fullName,
+        pendingSignup?.org || companyName,
+        targetEmail,
+        pendingSignup?.industry || industry,
+      );
+
+      let accessToken = verifiedFields.token || pendingSignup?.token;
+      let refreshToken = verifiedFields.refresh || pendingSignup?.refresh;
+      let resolvedName = verifiedFields.resolvedName;
+      let resolvedOrg = verifiedFields.resolvedOrg;
+      let resolvedIndustry = verifiedFields.resolvedIndustry;
+
+      if (!accessToken) {
+        const loginRes = await loginAccount({
+          email: targetEmail,
+          password,
+        });
+        const loginFields = resolveEmployerFields(
+          loginRes,
+          resolvedName,
+          resolvedOrg,
+          targetEmail,
+          resolvedIndustry,
+        );
+        accessToken = loginFields.token || accessToken;
+        refreshToken = loginFields.refresh || refreshToken;
+        resolvedName = loginFields.resolvedName || resolvedName;
+        resolvedOrg = loginFields.resolvedOrg || resolvedOrg;
+        resolvedIndustry = loginFields.resolvedIndustry || resolvedIndustry;
+      }
+
+      persistEmployerSession(
+        resolvedName,
+        resolvedOrg,
+        verifiedFields.resolvedEmail,
+        resolvedIndustry,
+        accessToken,
+        refreshToken,
+      );
+      setPassword('');
+      setPendingSignup(null);
+    } catch (err) {
+      handleAuthError(err);
+    } finally {
+      setIsSubmitting(false);
+    }
+  }
+
+  async function handleResendOtp() {
+    const targetEmail = normalizeEmail(pendingSignup?.email || workEmail);
+    if (!targetEmail || isResending) return;
+
+    setErrorBanner(null);
+    setInfoBanner(null);
+    setIsResending(true);
+
+    try {
+      await resendVerificationOtp({ email: targetEmail });
+      setInfoBanner('A new verification code has been sent to your inbox.');
+    } catch (err) {
+      handleAuthError(err);
+    } finally {
+      setIsResending(false);
+    }
+  }
+
+  function handleOtpChange(index: number, rawValue: string) {
+    const digits = rawValue.replace(/\D/g, '');
+    if (!digits) {
+      const next = [...otpDigits];
+      next[index] = '';
+      setOtpDigits(next);
+      return;
+    }
+
+    const next = [...otpDigits];
+    if (digits.length > 1) {
+      digits
+        .slice(0, OTP_LENGTH - index)
+        .split('')
+        .forEach((digit, offset) => {
+          next[index + offset] = digit;
+        });
+      setOtpDigits(next);
+      const focusIdx = Math.min(index + digits.length, OTP_LENGTH - 1);
+      otpRefs.current[focusIdx]?.focus();
+      const joined = next.join('');
+      if (joined.length === OTP_LENGTH) {
+        void verifyOtpCode(joined);
+      }
+      return;
+    }
+
+    next[index] = digits;
+    setOtpDigits(next);
+    if (index < OTP_LENGTH - 1) {
+      otpRefs.current[index + 1]?.focus();
+    }
+    const joined = next.join('');
+    if (joined.length === OTP_LENGTH) {
+      void verifyOtpCode(joined);
+    }
+  }
+
+  function handleOtpKeyDown(index: number, e: KeyboardEvent<HTMLInputElement>) {
+    if (e.key === 'Backspace' && !otpDigits[index] && index > 0) {
+      otpRefs.current[index - 1]?.focus();
+    } else if (e.key === 'ArrowLeft' && index > 0) {
+      otpRefs.current[index - 1]?.focus();
+    } else if (e.key === 'ArrowRight' && index < OTP_LENGTH - 1) {
+      otpRefs.current[index + 1]?.focus();
+    }
+  }
+
+  function handleOtpPaste(e: ClipboardEvent<HTMLInputElement>) {
+    e.preventDefault();
+    const pasted = e.clipboardData
+      .getData('text')
+      .replace(/\D/g, '')
+      .slice(0, OTP_LENGTH);
+    if (!pasted) return;
+    const next = Array(OTP_LENGTH).fill('');
+    pasted.split('').forEach((digit, idx) => {
+      next[idx] = digit;
+    });
+    setOtpDigits(next);
+    otpRefs.current[Math.min(pasted.length, OTP_LENGTH) - 1]?.focus();
+    if (pasted.length === OTP_LENGTH) {
+      void verifyOtpCode(pasted);
+    }
+  }
+
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();
     if (isSubmitting) return;
     setErrorBanner(null);
+    setInfoBanner(null);
+
+    if (mode === 'verify-email') {
+      await verifyOtpCode(otpDigits.join(''));
+      return;
+    }
 
     if (mode === 'signup') {
       if (
@@ -221,7 +581,7 @@ export function EmployerAuthPage() {
       const cleanName = fullName.trim();
       const cleanOrg = companyName.trim();
       const cleanIndustry = industry.trim();
-      const cleanEmail = workEmail.trim().toLowerCase();
+      const cleanEmail = normalizeEmail(workEmail);
 
       try {
         const res = await registerAccount({
@@ -244,14 +604,18 @@ export function EmployerAuthPage() {
           cleanEmail,
           cleanIndustry,
         );
-        persistEmployerSession(
-          resolvedName,
-          resolvedOrg,
-          resolvedEmail,
-          resolvedIndustry,
+
+        setPendingSignup({
+          name: resolvedName,
+          org: resolvedOrg,
+          email: resolvedEmail,
+          industry: resolvedIndustry,
           token,
           refresh,
-        );
+        });
+        setOtpDigits(Array(OTP_LENGTH).fill(''));
+        setMode('verify-email');
+        requestAnimationFrame(() => otpRefs.current[0]?.focus());
       } catch (err) {
         handleAuthError(err);
       } finally {
@@ -261,7 +625,7 @@ export function EmployerAuthPage() {
     }
 
     if (mode === 'login') {
-      const normalizedEmail = workEmail.trim().toLowerCase();
+      const normalizedEmail = normalizeEmail(workEmail);
       if (!normalizedEmail || !password) {
         setErrorBanner('Invalid work email or password. Please try again.');
         return;
@@ -302,7 +666,10 @@ export function EmployerAuthPage() {
           refresh,
         );
       } catch (err) {
-        handleAuthError(err);
+        handleAuthError(err, {
+          openVerificationOnUnverified: true,
+          emailForVerify: normalizedEmail,
+        });
       } finally {
         setIsSubmitting(false);
       }
@@ -317,7 +684,7 @@ export function EmployerAuthPage() {
 
       setIsSubmitting(true);
       try {
-        await forgotPassword({ email: workEmail.trim().toLowerCase() });
+        await forgotPassword({ email: normalizeEmail(workEmail) });
         setResetEmailSent(true);
       } catch (err) {
         handleAuthError(err);
@@ -348,7 +715,7 @@ export function EmployerAuthPage() {
       setIsSubmitting(true);
       try {
         await resetAccountPassword({
-          email: workEmail.trim().toLowerCase(),
+          email: normalizeEmail(workEmail),
           code: resetCode.trim(),
           new_password: password,
         });
@@ -369,13 +736,28 @@ export function EmployerAuthPage() {
       {/* Top Bar */}
       <header className="flex h-14 items-center justify-between border-b border-slate-200/80 bg-white px-6 sm:px-10">
         <BrandLogo to="/" />
-        <Link
-          to="/employers"
-          className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-600 transition-colors hover:text-[#0F172A]"
-        >
-          <ArrowLeft className="h-3.5 w-3.5" />
-          <span>Back to overview</span>
-        </Link>
+        {mode === 'verify-email' ? (
+          <Link
+            to="/employer/login"
+            onClick={() => {
+              setMode('login');
+              setErrorBanner(null);
+              setInfoBanner(null);
+            }}
+            className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-600 transition-colors hover:text-[#0F172A]"
+          >
+            <ArrowLeft className="h-3.5 w-3.5" />
+            <span>Back to Sign in</span>
+          </Link>
+        ) : (
+          <Link
+            to="/employers"
+            className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-600 transition-colors hover:text-[#0F172A]"
+          >
+            <ArrowLeft className="h-3.5 w-3.5" />
+            <span>Back to overview</span>
+          </Link>
+        )}
       </header>
 
       {/* Centered Split Auth Container */}
@@ -603,6 +985,92 @@ export function EmployerAuthPage() {
                   </p>
                 </div>
               </div>
+            )}
+
+            {mode === 'verify-email' && (
+              <form onSubmit={handleSubmit} className="py-4 text-center">
+                <h1 className="text-lg font-bold tracking-tight text-[#0F172A]">
+                  Verify your email
+                </h1>
+                <p className="mx-auto mt-1.5 max-w-[260px] text-[11px] leading-relaxed text-slate-500">
+                  Check your inbox we have sent a verification code to{' '}
+                  <span className="font-medium text-slate-700">
+                    {pendingSignup?.email || workEmail || 'Zainab@company.com'}
+                  </span>
+                </p>
+
+                {errorBanner && (
+                  <div
+                    role="alert"
+                    className="mt-3 flex items-center justify-center gap-1.5 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-[11px] font-medium text-red-700"
+                  >
+                    <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+                    <span>{errorBanner}</span>
+                  </div>
+                )}
+
+                {infoBanner && (
+                  <div className="mt-3 rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-[11px] font-medium text-emerald-800">
+                    {infoBanner}
+                  </div>
+                )}
+
+                <div
+                  className="mt-6 flex items-center justify-center gap-2"
+                  onPaste={handleOtpPaste}
+                >
+                  {otpDigits.map((digit, index) => (
+                    <input
+                      key={index}
+                      ref={(el) => {
+                        otpRefs.current[index] = el;
+                      }}
+                      type="text"
+                      inputMode="numeric"
+                      maxLength={1}
+                      aria-label={`Verification digit ${index + 1}`}
+                      value={digit}
+                      onChange={(e) => handleOtpChange(index, e.target.value)}
+                      onKeyDown={(e) => handleOtpKeyDown(index, e)}
+                      className="h-10 w-9 rounded-md border border-slate-200/90 bg-[#EDF1EF] text-center text-sm font-semibold text-[#0F172A] transition-colors focus:border-[#1F53C4] focus:bg-white focus:outline-none"
+                    />
+                  ))}
+                </div>
+
+                <button
+                  type="submit"
+                  disabled={
+                    isSubmitting || otpDigits.join('').length !== OTP_LENGTH
+                  }
+                  className="mt-5 w-full rounded-lg bg-[#1F53C4] py-2.5 text-xs font-semibold text-white transition-colors hover:bg-[#1944A3] disabled:opacity-50"
+                >
+                  {isSubmitting ? 'Verifying...' : 'Verify & continue'}
+                </button>
+
+                <p className="mt-5 text-[11px] text-slate-500">
+                  Didn&apos;t get it?{' '}
+                  <button
+                    type="button"
+                    disabled={isResending}
+                    onClick={() => void handleResendOtp()}
+                    className="font-semibold text-[#0F172A] hover:underline disabled:opacity-50"
+                  >
+                    {isResending ? 'Resending...' : 'Resend link'}
+                  </button>
+                </p>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMode('signup');
+                    setErrorBanner(null);
+                    setInfoBanner(null);
+                  }}
+                  className="mt-2.5 text-[10px] font-medium text-[#1F53C4] hover:underline"
+                >
+                  Change email address
+                </button>
+              </form>
             )}
 
             {mode === 'login' && (
@@ -834,7 +1302,7 @@ export function EmployerAuthPage() {
                   <Link
                     to={`/employer/reset-password${
                       workEmail.trim()
-                        ? `?email=${encodeURIComponent(workEmail.trim().toLowerCase())}`
+                        ? `?email=${encodeURIComponent(normalizeEmail(workEmail))}`
                         : ''
                     }`}
                     className="block w-full rounded-lg bg-[#1F53C4] py-2.5 text-xs font-semibold text-white hover:bg-[#1944A3]"

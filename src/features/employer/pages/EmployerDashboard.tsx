@@ -1,3 +1,4 @@
+import type React from 'react';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
 import {
@@ -22,6 +23,15 @@ import {
 import { BrandLogo } from '../../../components/BrandLogo';
 import { useJobsList } from '../../../hooks/useJobsList';
 import { setEmployerSprintDuration } from '../../../utils/sprintTimer';
+import {
+  readAllSprintSubmissions,
+  readSubmissionRecordsBySprintId,
+  SUBMISSIONS_UPDATED_EVENT,
+  type SprintSubmissionRecord,
+  type SubmittedFileSnapshot,
+  type UxArtboardSnapshot,
+  type UxArtboardStateId,
+} from '../../../utils/sprintSubmissions';
 
 type EmployerSection =
   | 'vetted-talent'
@@ -46,6 +56,12 @@ interface RequirementItem {
   detail: string;
 }
 
+interface UxCanvasChecks {
+  preserveState: boolean;
+  recoveryCta: boolean;
+  a11yContrast: boolean;
+}
+
 interface VettedCandidateRow {
   id: string;
   code: string;
@@ -61,6 +77,9 @@ interface VettedCandidateRow {
   submissionMethod: string;
   explanation: string;
   reportId?: string;
+  files: SubmittedFileSnapshot[];
+  uxScreens: UxArtboardSnapshot[];
+  uxChecks: UxCanvasChecks;
   criteria: { label: string; weight: string; score: number; note: string }[];
   commits: string;
   plagiarism: string;
@@ -98,18 +117,47 @@ interface ShortlistedRow {
   primaryTone: 'blue' | 'mint';
 }
 
-interface StoredSubmissionRecord {
-  submissionId: string;
-  sprintId: string;
-  reportId: string;
-  roleTitle: string;
-  trackLabel: string;
-  submittedAt: string;
-  elapsedSeconds: number;
-  completedDeliverables: number;
-  totalDeliverables: number;
-  notes?: string;
-  approachExplanation?: string;
+interface EmployerJobOption {
+  id: string;
+  title: string;
+}
+
+const UX_STATE_ORDER: UxArtboardStateId[] = [
+  'empty',
+  'uploading',
+  'error',
+  'verified',
+];
+
+function EmployerJobsAndShortlistsSection({
+  jobs,
+}: {
+  jobs: EmployerJobOption[];
+}) {
+  if (jobs.length === 0) return null;
+
+  return (
+    <section className="rounded-xl border border-slate-200/80 bg-white p-4">
+      <div className="flex items-center justify-between gap-2">
+        <h2 className="text-sm font-bold text-[#0F172A]">
+          Active roles linked to shortlists
+        </h2>
+        <span className="text-[11px] font-medium text-slate-500">
+          {jobs.length} role{jobs.length === 1 ? '' : 's'}
+        </span>
+      </div>
+      <div className="mt-2.5 flex flex-wrap gap-2">
+        {jobs.map((job) => (
+          <span
+            key={job.id}
+            className="rounded-full bg-[#F1F5F9] px-3 py-1 text-[11px] font-medium text-slate-700"
+          >
+            {job.title}
+          </span>
+        ))}
+      </div>
+    </section>
+  );
 }
 
 const NAV_ITEMS: {
@@ -171,7 +219,6 @@ const EMPLOYER_AUTH_KEY = 'vettedsprint_employer_auth';
 const EMPLOYER_POSTED_LISTS_BY_ID_KEY =
   'vettedsprint_employer_posted_lists_by_id';
 const EMPLOYER_JOBS_BY_ID_KEY = 'vettedsprint_employer_jobs_by_id';
-const SUBMISSIONS_STORAGE_KEY = 'vettedsprint_submissions_by_id';
 
 export function readActiveEmployerSession(): ActiveEmployerSession | null {
   if (typeof window === 'undefined') return null;
@@ -264,9 +311,18 @@ function readEmployerPostedJobs(employerId: string): PostedJobRow[] {
   try {
     const raw = localStorage.getItem(EMPLOYER_POSTED_LISTS_BY_ID_KEY);
     if (!raw) return [];
-    const map = JSON.parse(raw) as Record<string, PostedJobRow[]>;
-    const list = map[employerId];
-    return Array.isArray(list) ? list : [];
+    const parsed = JSON.parse(raw) as unknown;
+    if (Array.isArray(parsed)) {
+      return parsed.filter((item): item is PostedJobRow =>
+        Boolean(item && typeof item === 'object'),
+      );
+    }
+    if (parsed && typeof parsed === 'object') {
+      const map = parsed as Record<string, unknown>;
+      const list = map[employerId];
+      return Array.isArray(list) ? (list as PostedJobRow[]) : [];
+    }
+    return [];
   } catch {
     return [];
   }
@@ -279,10 +335,23 @@ function writeEmployerPostedJobs(
   if (typeof window === 'undefined' || !employerId) return;
   try {
     const raw = localStorage.getItem(EMPLOYER_POSTED_LISTS_BY_ID_KEY);
-    const map = raw
-      ? (JSON.parse(raw) as Record<string, PostedJobRow[]>)
-      : {};
+    const parsed = raw ? (JSON.parse(raw) as unknown) : {};
+    const map: Record<string, unknown> =
+      parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+        ? (parsed as Record<string, unknown>)
+        : {};
+
     map[employerId] = jobs;
+
+    for (const job of jobs) {
+      map[job.id] = {
+        id: job.id,
+        jobId: job.id,
+        status: job.status,
+        accessOpen: job.accessOpen,
+      };
+    }
+
     localStorage.setItem(EMPLOYER_POSTED_LISTS_BY_ID_KEY, JSON.stringify(map));
   } catch {
     // ignore storage errors
@@ -300,7 +369,12 @@ function writePublishedEmployerJobBrief(
     workType: string;
     compensation: string;
     sprintName: string;
+    durationMinutes: number;
     description: string;
+    objective: string;
+    apiIntegration: string;
+    roleExpectations: string;
+    deliverables: string[];
     instructions: string[];
     requirements: string[];
     starterResources: { file: string; tag: string; content?: string }[];
@@ -351,68 +425,83 @@ function persistEmployerProfileRecord(
   }
 }
 
+function extractFilledUxScreens(
+  record: SprintSubmissionRecord,
+): UxArtboardSnapshot[] {
+  const screens = record.uxCanvas?.screens;
+  if (!screens) return [];
+
+  return UX_STATE_ORDER.map((id) => screens[id])
+    .filter((screen): screen is UxArtboardSnapshot => Boolean(screen))
+    .filter(
+      (screen) =>
+        screen.title.trim().length > 0 ||
+        screen.helper.trim().length > 0 ||
+        screen.ctaLabel.trim().length > 0 ||
+        screen.secondaryLabel.trim().length > 0,
+    );
+}
+
 function readSubmittedCandidatesFromStorage(): VettedCandidateRow[] {
-  if (typeof window === 'undefined') return [];
-  try {
-    const raw =
-      sessionStorage.getItem(SUBMISSIONS_STORAGE_KEY) ||
-      localStorage.getItem(SUBMISSIONS_STORAGE_KEY);
-    if (!raw) return [];
+  const records = readAllSprintSubmissions();
+  return records
+    .slice()
+    .sort((a, b) => b.submittedAt.localeCompare(a.submittedAt))
+    .map((sub, idx) => {
+      const mins = Math.max(1, Math.round((sub.elapsedSeconds || 0) / 60));
+      const pct =
+        sub.totalDeliverables > 0
+          ? Math.round(
+              (sub.completedDeliverables / sub.totalDeliverables) * 100,
+            )
+          : 80;
 
-    const map = JSON.parse(raw) as Record<string, StoredSubmissionRecord>;
-    return Object.values(map)
-      .sort((a, b) => b.submittedAt.localeCompare(a.submittedAt))
-      .map((sub, idx) => {
-        const mins = Math.max(1, Math.round((sub.elapsedSeconds || 0) / 60));
-        const pct =
-          sub.totalDeliverables > 0
-            ? Math.round(
-                (sub.completedDeliverables / sub.totalDeliverables) * 100,
-              )
-            : 80;
+      const lowerTrack = (sub.trackLabel || '').toLowerCase();
+      const track: Exclude<TrackFilter, 'All tracks'> =
+        lowerTrack.includes('data')
+          ? 'Data Analysis'
+          : lowerTrack.includes('product') || lowerTrack.includes('ux')
+            ? 'Product'
+            : 'Backend';
 
-        const lowerTrack = (sub.trackLabel || '').toLowerCase();
-        const track: Exclude<TrackFilter, 'All tracks'> =
-          lowerTrack.includes('data')
-            ? 'Data Analysis'
-            : lowerTrack.includes('product') || lowerTrack.includes('ux')
-              ? 'Product'
-              : 'Backend';
-
-        return {
-          id: sub.submissionId || `sub-${idx + 1}`,
-          code: `CAND-${String(idx + 1).padStart(3, '0')}`,
-          locationTrack: `Lagos · ${sub.trackLabel || 'Assessment'}`,
-          track,
-          sprintName: `${sub.roleTitle} (${sub.trackLabel})`,
-          duration: `${mins} min`,
-          score: `${pct}/100`,
-          scoreTone: pct >= 85 ? 'teal' : 'blue',
-          integrity: 'Verified',
-          roleTitle: sub.roleTitle,
-          submittedDate: new Date(sub.submittedAt).toLocaleDateString(),
-          submissionMethod: 'Workspace Submission',
-          reportId: sub.reportId,
-          explanation:
-            sub.approachExplanation ||
-            sub.notes ||
-            'Submitted workspace deliverables without an approach explanation.',
-          criteria: [
-            {
-              label: 'Deliverables Completed',
-              weight: '100%',
-              score: pct,
-              note: `${sub.completedDeliverables} of ${sub.totalDeliverables} deliverables completed`,
-            },
-          ],
-          commits: `${sub.completedDeliverables}/${sub.totalDeliverables} deliverables`,
-          plagiarism: 'Clean',
-          declaration: 'Submitted via VettedSprint Workspace',
-        };
-      });
-  } catch {
-    return [];
-  }
+      return {
+        id: sub.submissionId || `sub-${idx + 1}`,
+        code: `CAND-${String(idx + 1).padStart(3, '0')}`,
+        locationTrack: `Lagos · ${sub.trackLabel || 'Assessment'}`,
+        track,
+        sprintName: `${sub.roleTitle} (${sub.trackLabel})`,
+        duration: `${mins} min`,
+        score: `${pct}/100`,
+        scoreTone: pct >= 85 ? 'teal' : 'blue',
+        integrity: 'Verified',
+        roleTitle: sub.roleTitle,
+        submittedDate: new Date(sub.submittedAt).toLocaleDateString(),
+        submissionMethod: 'Workspace Submission',
+        reportId: sub.reportId,
+        files: sub.files ?? [],
+        uxScreens: extractFilledUxScreens(sub),
+        uxChecks: {
+          preserveState: Boolean(sub.uxCanvas?.checks?.preserveState),
+          recoveryCta: Boolean(sub.uxCanvas?.checks?.recoveryCta),
+          a11yContrast: Boolean(sub.uxCanvas?.checks?.a11yContrast),
+        },
+        explanation:
+          sub.approachExplanation ||
+          sub.notes ||
+          'Submitted workspace deliverables without an approach explanation.',
+        criteria: [
+          {
+            label: 'Deliverables Completed',
+            weight: '100%',
+            score: pct,
+            note: `${sub.completedDeliverables} of ${sub.totalDeliverables} deliverables completed`,
+          },
+        ],
+        commits: `${sub.completedDeliverables}/${sub.totalDeliverables} deliverables`,
+        plagiarism: 'Clean',
+        declaration: 'Submitted via VettedSprint Workspace',
+      };
+    });
 }
 
 export function EmployerDashboard() {
@@ -523,7 +612,8 @@ export function EmployerDashboard() {
     },
   ]);
 
-  const [sprintDurationMinutes, setSprintDurationMinutes] = useState<string>('30');
+  const [sprintDurationMinutes, setSprintDurationMinutes] =
+    useState<string>('30');
 
   const [rubricRows, setRubricRows] = useState<RubricRow[]>([
     { id: 'r-1', name: 'Correctness & Edge Cases', weight: 40 },
@@ -548,6 +638,8 @@ export function EmployerDashboard() {
   const [minRubricScore, setMinRubricScore] = useState('85');
   const [antiMalpracticeMode, setAntiMalpracticeMode] = useState('Required');
   const [defaultSprintWindow, setDefaultSprintWindow] = useState('30 min');
+
+  const [bannerMessage, setBannerMessage] = useState<string | null>(null);
 
   useEffect(() => {
     const syncWorkspaceState = () => {
@@ -574,10 +666,12 @@ export function EmployerDashboard() {
 
     syncWorkspaceState();
     window.addEventListener('storage', syncWorkspaceState);
-    return () => window.removeEventListener('storage', syncWorkspaceState);
+    window.addEventListener(SUBMISSIONS_UPDATED_EVENT, syncWorkspaceState);
+    return () => {
+      window.removeEventListener('storage', syncWorkspaceState);
+      window.removeEventListener(SUBMISSIONS_UPDATED_EVENT, syncWorkspaceState);
+    };
   }, []);
-
-  const [bannerMessage, setBannerMessage] = useState<string | null>(null);
 
   useEffect(() => {
     setActiveNav(resolveInitialSection(location.pathname));
@@ -586,6 +680,7 @@ export function EmployerDashboard() {
   const allPostedJobs = useMemo<PostedJobRow[]>(() => {
     const normalizedCompany = profileCompanyName.trim().toLowerCase();
     const normalizedEmail = workEmail.trim().toLowerCase();
+    const metricsBySprintId = readSubmissionRecordsBySprintId();
 
     const ownedBackendJobs: PostedJobRow[] = backendJobs
       .filter((item) => {
@@ -614,8 +709,11 @@ export function EmployerDashboard() {
       .map((item, idx) => {
         const raw = item as unknown as Record<string, unknown>;
         const id = String(raw.id ?? `api-posted-${idx + 1}`);
+        const sprintId = String(raw.sprintId ?? raw.sprint_id ?? id).trim();
         const isLive =
-          typeof raw.isLive === 'boolean' ? raw.isLive : raw.status !== 'closed';
+          typeof raw.isLive === 'boolean'
+            ? raw.isLive
+            : raw.status !== 'closed';
         const title =
           typeof raw.title === 'string' && raw.title.trim()
             ? raw.title.trim()
@@ -633,6 +731,9 @@ export function EmployerDashboard() {
             ? raw.sprintTitle.trim()
             : `${title} Sprint`;
 
+        const metrics =
+          metricsBySprintId[sprintId] ?? metricsBySprintId[id] ?? null;
+
         return {
           id,
           title,
@@ -645,8 +746,9 @@ export function EmployerDashboard() {
           sprintBadge: isLive ? 'Live · 4 days' : 'Closed · Role filled',
           sprintSummary: `Sprint: ${sprintTitle} · Live opening`,
           submissionsCount:
-            typeof raw.applicantsCount === 'number' ? raw.applicantsCount : 0,
-          verifiedCount: 0,
+            metrics?.submissionsCount ??
+            (typeof raw.applicantsCount === 'number' ? raw.applicantsCount : 0),
+          verifiedCount: metrics?.verifiedCount ?? 0,
           status: isLive ? 'Live' : 'Closed',
           accessOpen: isLive,
         };
@@ -657,10 +759,33 @@ export function EmployerDashboard() {
       byId.set(j.id, j);
     }
     for (const j of ownedBackendJobs) {
-      byId.set(j.id, { ...(byId.get(j.id) ?? {}), ...j });
+      const existing = byId.get(j.id);
+      byId.set(j.id, existing ? { ...j, ...existing } : j);
     }
-    return Array.from(byId.values());
-  }, [activeEmployerId, backendJobs, postedJobs, profileCompanyName, workEmail]);
+
+    return Array.from(byId.values()).map((job) => {
+      const metrics = metricsBySprintId[job.id];
+      if (!metrics) return job;
+      return {
+        ...job,
+        submissionsCount: metrics.submissionsCount,
+        verifiedCount: metrics.verifiedCount,
+        sprintSummary: `Sprint: ${job.sprintName} · ${metrics.submissionsCount} submissions · ${metrics.verifiedCount} verified`,
+      };
+    });
+  }, [
+    activeEmployerId,
+    backendJobs,
+    postedJobs,
+    profileCompanyName,
+    workEmail,
+    vettedCandidates,
+  ]);
+
+  const employerJobOptions = useMemo<EmployerJobOption[]>(
+    () => allPostedJobs.map((job) => ({ id: job.id, title: job.title })),
+    [allPostedJobs],
+  );
 
   useEffect(() => {
     writeEmployerPostedJobs(activeEmployerId, postedJobs);
@@ -681,6 +806,8 @@ export function EmployerDashboard() {
 
   const handleLogout = useCallback(() => {
     try {
+      localStorage.removeItem(EMPLOYER_AUTH_KEY);
+      localStorage.removeItem(ACTIVE_EMPLOYER_ID_KEY);
       localStorage.removeItem('vettedsprint_auth');
       sessionStorage.removeItem('vettedsprint_started_assessment');
       sessionStorage.removeItem('vettedsprint_active_sprint_id');
@@ -693,7 +820,8 @@ export function EmployerDashboard() {
   const filteredCandidates = useMemo(() => {
     const q = candidateSearch.trim().toLowerCase();
     return vettedCandidates.filter((c) => {
-      const matchesTrack = trackFilter === 'All tracks' || c.track === trackFilter;
+      const matchesTrack =
+        trackFilter === 'All tracks' || c.track === trackFilter;
       if (!matchesTrack) return false;
       if (!q) return true;
       return (
@@ -749,21 +877,75 @@ export function EmployerDashboard() {
     [savedNotesByCandidate],
   );
 
-  const handleToggleShortlist = useCallback((candidateId: string) => {
-    setShortlistedIds((prev) =>
-      prev.includes(candidateId)
-        ? prev.filter((id) => id !== candidateId)
-        : [...prev, candidateId],
-    );
-  }, []);
+  const handleToggleShortlist = useCallback(
+    (candidateId: string) => {
+      setShortlistedIds((prev) => {
+        const exists = prev.includes(candidateId);
+        if (exists) {
+          setShortlistedRows((rows) =>
+            rows.filter((row) => row.id !== candidateId),
+          );
+          return prev.filter((id) => id !== candidateId);
+        }
 
-  const handleToggleJobAccess = useCallback((jobId: string) => {
-    setPostedJobs((prev) =>
-      prev.map((job) =>
-        job.id === jobId ? { ...job, accessOpen: !job.accessOpen } : job,
-      ),
-    );
-  }, []);
+        const candidate = vettedCandidates.find((c) => c.id === candidateId);
+        setShortlistedRows((rows) => {
+          if (rows.some((row) => row.id === candidateId)) return rows;
+          const nextRow: ShortlistedRow = candidate
+            ? {
+                id: candidate.id,
+                code: candidate.code,
+                score: candidate.score,
+                statusPill: 'Shortlisted',
+                statusTone: 'teal',
+                metaLine: `${candidate.locationTrack} · ${candidate.duration}`,
+                roleLine: candidate.sprintName,
+                track: candidate.track,
+                primaryAction: 'Send invite',
+                primaryTone: 'blue',
+              }
+            : {
+                id: candidateId,
+                code: candidateId,
+                score: '—',
+                statusPill: 'Shortlisted',
+                statusTone: 'teal',
+                metaLine: 'Verified sprint',
+                roleLine: 'Shortlisted candidate',
+                track: 'Backend',
+                primaryAction: 'Send invite',
+                primaryTone: 'blue',
+              };
+          return [nextRow, ...rows];
+        });
+        return [...prev, candidateId];
+      });
+    },
+    [vettedCandidates],
+  );
+
+  const handleToggleJobAccess = useCallback(
+    (jobId: string) => {
+      setPostedJobs((prev) => {
+        const updated = prev.map((job) => {
+          if (job.id !== jobId) return job;
+          const nextAccessOpen = !job.accessOpen;
+          const nextStatus: 'Live' | 'Closed' = nextAccessOpen
+            ? 'Live'
+            : 'Closed';
+          return {
+            ...job,
+            accessOpen: nextAccessOpen,
+            status: nextStatus,
+            sprintBadge: nextAccessOpen ? 'Live · 5 days' : 'Closed · Locked',
+          };
+        });
+        writeEmployerPostedJobs(activeEmployerId, updated);
+        return updated;
+      });
+    },
+    [activeEmployerId],
+  );
 
   const handleGenerateSprintDraft = useCallback(() => {
     const baseRole = jobTitle.trim() || 'Backend Engineer';
@@ -772,7 +954,7 @@ export function EmployerDashboard() {
       `Implement a practical task for ${baseRole} within a ${sprintDurationMinutes}-minute window that enforces clear edge-case handling and returns clear responses.`,
     );
     setApiIntegrationText(
-      `Integrate the module cleanly into the service handler with safe fallback behavior.`,
+      'Integrate the module cleanly into the service handler with safe fallback behavior.',
     );
     setRoleExpectationsText(
       `${baseRole} candidates should verify edge cases and document key tradeoffs.`,
@@ -791,7 +973,10 @@ export function EmployerDashboard() {
     (e: React.FormEvent) => {
       e.preventDefault();
       try {
-        const hasAuth = Boolean(localStorage.getItem('vettedsprint_auth'));
+        const hasAuth = Boolean(
+          localStorage.getItem(EMPLOYER_AUTH_KEY) ||
+            localStorage.getItem('vettedsprint_auth'),
+        );
         const hasStarted =
           sessionStorage.getItem('vettedsprint_started_assessment') === 'true';
         if (!hasAuth && !hasStarted) {
@@ -811,12 +996,17 @@ export function EmployerDashboard() {
 
       const jobId = `job-${Date.now()}`;
       const parsedMinutes = Number(sprintDurationMinutes);
-      if (Number.isFinite(parsedMinutes) && parsedMinutes > 0) {
-        setEmployerSprintDuration(jobId, Math.round(parsedMinutes * 60));
-      }
+      const durationMinutes =
+        Number.isFinite(parsedMinutes) && parsedMinutes > 0
+          ? parsedMinutes
+          : 30;
+      setEmployerSprintDuration(jobId, Math.round(durationMinutes * 60));
 
       const formattedInstructions = requirementsList
         .map((req) => (req.detail ? `${req.title}: ${req.detail}` : req.title))
+        .filter(Boolean);
+      const deliverableLabels = deliverablesList
+        .map((d) => d.label.trim())
         .filter(Boolean);
 
       writePublishedEmployerJobBrief(jobId, {
@@ -828,7 +1018,12 @@ export function EmployerDashboard() {
         workType,
         compensation: resolvedComp,
         sprintName: trimmedSprint,
+        durationMinutes,
         description: roleSummary.trim() || objectiveText.trim(),
+        objective: objectiveText.trim(),
+        apiIntegration: apiIntegrationText.trim(),
+        roleExpectations: roleExpectationsText.trim(),
+        deliverables: deliverableLabels,
         instructions: formattedInstructions,
         requirements: formattedInstructions,
         starterResources: deliverablesList.map((d, idx) => ({
@@ -880,6 +1075,8 @@ export function EmployerDashboard() {
       requirementsList,
       roleSummary,
       objectiveText,
+      apiIntegrationText,
+      roleExpectationsText,
       deliverablesList,
       rubricRows,
     ],
@@ -1022,7 +1219,9 @@ export function EmployerDashboard() {
                     Median rubric score
                   </p>
                   <p className="mt-1.5 text-2xl font-bold text-[#0B7B71]">
-                    {vettedCandidates.length > 0 ? vettedCandidates[0].score : '—'}
+                    {vettedCandidates.length > 0
+                      ? vettedCandidates[0].score
+                      : '—'}
                   </p>
                   <p className="mt-1 text-[10px] text-slate-400">
                     {vettedCandidates.length > 0
@@ -1048,7 +1247,6 @@ export function EmployerDashboard() {
                 </div>
               </div>
 
-              {/* Active sprints & open roles */}
               <section className="rounded-xl border border-slate-200/80 bg-white p-4">
                 <div className="flex items-center justify-between">
                   <div>
@@ -1071,8 +1269,7 @@ export function EmployerDashboard() {
                   )}
                 </div>
 
-                {allPostedJobs.filter((j) => j.status === 'Live').length ===
-                0 ? (
+                {allPostedJobs.filter((j) => j.status === 'Live').length === 0 ? (
                   <div className="mt-3 rounded-lg border border-dashed border-slate-200 bg-[#F8FAFC] p-5 text-center">
                     <p className="text-xs font-bold text-[#0F172A]">
                       No active sprints or open roles yet
@@ -1122,7 +1319,6 @@ export function EmployerDashboard() {
                 )}
               </section>
 
-              {/* Candidate Pool Table / Empty State */}
               <section className="rounded-xl border border-slate-200/80 bg-white p-4">
                 <div className="flex flex-wrap items-center justify-between gap-3">
                   <div className="flex flex-wrap items-center gap-1.5">
@@ -1180,12 +1376,12 @@ export function EmployerDashboard() {
                       <thead>
                         <tr className="border-b border-slate-100 text-[10px] font-medium text-slate-400">
                           <th className="py-2 pr-4 font-medium">Candidate</th>
-                          <th className="py-2 px-3 font-medium">
+                          <th className="px-3 py-2 font-medium">
                             Completed micro-sprint
                           </th>
-                          <th className="py-2 px-3 font-medium">Duration</th>
-                          <th className="py-2 px-3 font-medium">Score</th>
-                          <th className="py-2 px-3 font-medium">Integrity</th>
+                          <th className="px-3 py-2 font-medium">Duration</th>
+                          <th className="px-3 py-2 font-medium">Score</th>
+                          <th className="px-3 py-2 font-medium">Integrity</th>
                           <th className="py-2 pl-3 text-right font-medium">
                             Action
                           </th>
@@ -1202,13 +1398,13 @@ export function EmployerDashboard() {
                                 {cand.locationTrack}
                               </p>
                             </td>
-                            <td className="py-3 px-3 text-[11px] text-slate-700">
+                            <td className="px-3 py-3 text-[11px] text-slate-700">
                               {cand.sprintName}
                             </td>
-                            <td className="py-3 px-3 text-[11px] text-slate-500">
+                            <td className="px-3 py-3 text-[11px] text-slate-500">
                               {cand.duration}
                             </td>
-                            <td className="py-3 px-3">
+                            <td className="px-3 py-3">
                               <span
                                 className={`inline-block rounded-full px-2.5 py-0.5 text-[10px] font-semibold text-white ${
                                   cand.scoreTone === 'teal'
@@ -1219,7 +1415,7 @@ export function EmployerDashboard() {
                                 {cand.score}
                               </span>
                             </td>
-                            <td className="py-3 px-3">
+                            <td className="px-3 py-3">
                               <span className="inline-block rounded-full bg-[#DCE3F8] px-2.5 py-0.5 text-[10px] font-medium text-[#1F53C4]">
                                 {cand.integrity}
                               </span>
@@ -1443,15 +1639,18 @@ export function EmployerDashboard() {
                                   onClick={() =>
                                     handleOpenDossier(vettedCandidates[0])
                                   }
-                                  className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-[11px] font-semibold text-slate-700 hover:bg-slate-50"
+                                  className="rounded-lg bg-[#E8ECFA] px-3 py-1.5 text-[11px] font-semibold text-[#1F53C4] hover:bg-[#DCE3F8]"
                                 >
                                   View dossier
                                 </button>
                               )}
-                              <span className="text-[10px] text-slate-400">
-                                Closed
-                              </span>
-                              <span className="inline-block h-4 w-7 rounded-full bg-slate-200" />
+                              <button
+                                type="button"
+                                onClick={() => handleToggleJobAccess(job.id)}
+                                className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-[11px] font-semibold text-slate-700 hover:bg-slate-50"
+                              >
+                                Reopen role
+                              </button>
                             </>
                           )}
                         </div>
@@ -1463,88 +1662,58 @@ export function EmployerDashboard() {
             </>
           )}
 
-          {/* Role Applicants Drill-Down */}
+          {/* 2B. ROLE APPLICANTS */}
           {activeNav === 'posted-jobs' && selectedJobForApplicants && (
             <div className="space-y-4">
-              <div className="flex flex-wrap items-center justify-between gap-3">
-                <div>
-                  <h1 className="text-2xl font-bold tracking-tight text-[#0F172A]">
-                    Role application
-                  </h1>
-                  <p className="text-xs text-slate-500">
-                    View candidates who applied to posted role.
-                  </p>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => handleNavClick('post-job')}
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-[#2B46A8] px-4 py-2 text-xs font-semibold text-white hover:bg-[#22388A]"
-                >
-                  <Plus className="h-3.5 w-3.5" />
-                  <span>Post job &amp; sprint</span>
-                </button>
-              </div>
+              <button
+                type="button"
+                onClick={() => setSelectedJobForApplicants(null)}
+                className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-600 hover:text-[#0F172A]"
+              >
+                <ArrowLeft className="h-3.5 w-3.5" />
+                <span>Back to posted jobs</span>
+              </button>
 
-              <section className="rounded-xl border border-slate-200/80 bg-white p-4">
-                <button
-                  type="button"
-                  onClick={() => setSelectedJobForApplicants(null)}
-                  className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-500 hover:text-[#0F172A]"
-                >
-                  <ArrowLeft className="h-3 w-3" />
-                  <span>Back to posted jobs &amp; sprints</span>
-                </button>
-                <h2 className="mt-2 text-base font-bold text-[#0F172A]">
-                  Applicants for {selectedJobForApplicants.title}
-                </h2>
-                <p className="text-[11px] text-slate-500">
+              <section className="rounded-xl border border-slate-200/80 bg-white p-5">
+                <h1 className="text-xl font-bold text-[#0F172A]">
+                  {selectedJobForApplicants.title}
+                </h1>
+                <p className="mt-0.5 text-xs text-slate-500">
+                  {selectedJobForApplicants.sprintName} ·{' '}
                   {selectedJobForApplicants.location}
-                  {selectedJobForApplicants.compensation
-                    ? ` · ${selectedJobForApplicants.compensation}`
-                    : ''}{' '}
-                  · {vettedCandidates.length} applicants
                 </p>
-              </section>
 
-              {vettedCandidates.length === 0 ? (
-                <div className="rounded-xl border border-dashed border-slate-200 bg-white p-8 text-center">
-                  <p className="text-xs font-bold text-[#0F172A]">
-                    No applicants yet for this role
-                  </p>
-                  <p className="mt-1 text-[11px] text-slate-500">
-                    Candidates who complete the attached sprint will appear
-                    here for review.
-                  </p>
-                </div>
-              ) : (
-                <div className="space-y-3">
-                  {vettedCandidates.map((cand) => (
-                    <div
-                      key={cand.id}
-                      className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200/80 bg-white p-4"
-                    >
-                      <div>
-                        <p className="text-sm font-bold text-[#0F172A]">
-                          {cand.code}
-                        </p>
-                        <p className="text-[11px] text-slate-500">
-                          Location: {cand.locationTrack.split('·')[0].trim()}
-                        </p>
-                        <p className="text-[11px] text-slate-500">
-                          Sprint duration: {cand.duration}
-                        </p>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => handleOpenDossier(cand)}
-                        className="rounded-lg bg-[#E8ECFA] px-3.5 py-1.5 text-xs font-semibold text-[#1F53C4] hover:bg-[#DCE3F8]"
+                {vettedCandidates.length === 0 ? (
+                  <div className="mt-4 rounded-lg border border-dashed border-slate-200 bg-[#F8FAFC] p-6 text-center text-xs text-slate-500">
+                    No applicants have submitted this sprint yet.
+                  </div>
+                ) : (
+                  <div className="mt-4 space-y-2.5">
+                    {vettedCandidates.map((cand) => (
+                      <div
+                        key={cand.id}
+                        className="flex flex-wrap items-center justify-between gap-3 rounded-lg bg-[#F8FAFC] p-3.5"
                       >
-                        Review dossier
-                      </button>
-                    </div>
-                  ))}
-                </div>
-              )}
+                        <div>
+                          <p className="text-xs font-bold text-[#0F172A]">
+                            {cand.code} · {cand.score}
+                          </p>
+                          <p className="text-[11px] text-slate-500">
+                            {cand.sprintName} · {cand.duration}
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => handleOpenDossier(cand)}
+                          className="rounded-lg bg-[#E8ECFA] px-3.5 py-1.5 text-xs font-semibold text-[#1F53C4] hover:bg-[#DCE3F8]"
+                        >
+                          Review dossier
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </section>
             </div>
           )}
 
@@ -1561,7 +1730,6 @@ export function EmployerDashboard() {
                 </p>
               </div>
 
-              {/* 1. Role details */}
               <section className="space-y-3 rounded-xl border border-slate-200/80 bg-white p-5">
                 <h2 className="text-sm font-bold text-[#0F172A]">
                   1. Role details
@@ -1663,7 +1831,6 @@ export function EmployerDashboard() {
                 </div>
               </section>
 
-              {/* 2. Application micro-sprint */}
               <section className="space-y-4 rounded-xl border border-slate-200/80 bg-white p-5">
                 <div className="flex items-center justify-between gap-2">
                   <h2 className="text-sm font-bold text-[#0F172A]">
@@ -1803,7 +1970,8 @@ export function EmployerDashboard() {
                             {
                               id: `req-${Date.now()}`,
                               title: `${prev.length + 1}. Additional Rule`,
-                              detail: 'Describe expected behavior and edge cases.',
+                              detail:
+                                'Describe expected behavior and edge cases.',
                             },
                           ])
                         }
@@ -1867,7 +2035,6 @@ export function EmployerDashboard() {
                   </div>
                 </div>
 
-                {/* Evaluation Rubric */}
                 <div className="space-y-2 rounded-lg border border-slate-200/80 bg-[#F8FAFC] p-4">
                   <div className="flex items-center justify-between">
                     <span className="text-xs font-bold text-[#0F172A]">
@@ -1907,7 +2074,10 @@ export function EmployerDashboard() {
                             setRubricRows((prev) =>
                               prev.map((r) =>
                                 r.id === row.id
-                                  ? { ...r, weight: Number(e.target.value) || 0 }
+                                  ? {
+                                      ...r,
+                                      weight: Number(e.target.value) || 0,
+                                    }
                                   : r,
                               ),
                             )
@@ -1934,7 +2104,6 @@ export function EmployerDashboard() {
                   ))}
                 </div>
 
-                {/* Require anti-malpractice telemetry */}
                 <label className="flex items-center justify-between rounded-lg bg-[#F8FAFC] p-3 text-xs">
                   <div>
                     <p className="font-bold text-[#0F172A]">
@@ -2044,7 +2213,11 @@ export function EmployerDashboard() {
                         }}
                         className="inline-flex items-center gap-1.5 rounded-lg bg-[#2B46A8] px-4 py-2 text-xs font-semibold text-white hover:bg-[#22388A]"
                       >
-                        <Bookmark className="h-3.5 w-3.5" />
+                        {shortlistedIds.includes(selectedCandidate.id) ? (
+                          <Check className="h-3.5 w-3.5" />
+                        ) : (
+                          <Bookmark className="h-3.5 w-3.5" />
+                        )}
                         <span>
                           {shortlistedIds.includes(selectedCandidate.id)
                             ? 'Shortlisted for interview'
@@ -2111,6 +2284,70 @@ export function EmployerDashboard() {
                             {selectedCandidate.explanation}
                           </p>
                         </div>
+
+                        {selectedCandidate.files.length > 0 && (
+                          <div className="space-y-2">
+                            <p className="text-[11px] font-bold text-[#0F172A]">
+                              Submitted files ({selectedCandidate.files.length})
+                            </p>
+                            {selectedCandidate.files.map((file) => (
+                              <div
+                                key={file.name}
+                                className="overflow-hidden rounded-lg border border-slate-200/80 bg-[#F8FAFC]"
+                              >
+                                <div className="flex items-center justify-between border-b border-slate-200/70 bg-white px-3 py-1.5 text-[10px]">
+                                  <span className="font-mono font-semibold text-slate-900">
+                                    {file.name}
+                                  </span>
+                                  <span className="text-slate-500">
+                                    {file.language}
+                                  </span>
+                                </div>
+                                <pre className="max-h-48 overflow-auto p-3 font-mono text-[11px] leading-relaxed text-slate-800">
+                                  {file.content}
+                                </pre>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+
+                        {selectedCandidate.uxScreens.length > 0 && (
+                          <div className="space-y-2">
+                            <p className="text-[11px] font-bold text-[#0F172A]">
+                              UX artboard states (
+                              {selectedCandidate.uxScreens.length})
+                            </p>
+                            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                              {selectedCandidate.uxScreens.map((screen) => (
+                                <div
+                                  key={screen.id}
+                                  className="rounded-lg border border-slate-200/80 bg-[#F8FAFC] p-3"
+                                >
+                                  <div className="flex items-center justify-between gap-2">
+                                    <span className="rounded-full bg-[#DCECE9] px-2 py-0.5 text-[10px] font-semibold text-[#0B7B71]">
+                                      {screen.label}
+                                    </span>
+                                    {screen.stepBadge && (
+                                      <span className="text-[10px] text-slate-400">
+                                        {screen.stepBadge}
+                                      </span>
+                                    )}
+                                  </div>
+                                  {screen.title && (
+                                    <p className="mt-1.5 text-xs font-bold text-[#0F172A]">
+                                      {screen.title}
+                                    </p>
+                                  )}
+                                  {screen.helper && (
+                                    <p className="mt-1 text-[11px] text-slate-600">
+                                      {screen.helper}
+                                    </p>
+                                  )}
+                                </div>
+                              ))}
+                            </div>
+                          </div>
+                        )}
                       </section>
                     </div>
 
@@ -2144,6 +2381,51 @@ export function EmployerDashboard() {
                             {selectedCandidate.declaration}
                           </span>
                         </div>
+                      </section>
+
+                      <section className="space-y-2.5 rounded-xl border border-slate-200/80 bg-white p-5">
+                        <div className="flex items-center justify-between">
+                          <h2 className="text-xs font-bold text-[#0F172A]">
+                            UX state verification
+                          </h2>
+                          <span className="text-[10px] font-semibold text-[#0B7B71]">
+                            {
+                              [
+                                selectedCandidate.uxChecks.preserveState,
+                                selectedCandidate.uxChecks.recoveryCta,
+                                selectedCandidate.uxChecks.a11yContrast,
+                              ].filter(Boolean).length
+                            }
+                            /3 checked
+                          </span>
+                        </div>
+
+                        {(
+                          [
+                            ['preserveState', 'Preserve state across retries'],
+                            ['recoveryCta', 'Error recovery CTA present'],
+                            ['a11yContrast', 'Accessibility contrast verified'],
+                          ] as const
+                        ).map(([key, label]) => {
+                          const passed = selectedCandidate.uxChecks[key];
+                          return (
+                            <div
+                              key={key}
+                              className="flex items-center justify-between rounded-lg bg-[#F8FAFC] px-3 py-2 text-[11px]"
+                            >
+                              <span className="text-slate-600">{label}</span>
+                              <span
+                                className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
+                                  passed
+                                    ? 'bg-[#DCECE9] text-[#0B7B71]'
+                                    : 'bg-slate-200/80 text-slate-500'
+                                }`}
+                              >
+                                {passed ? 'Passed' : 'Unchecked'}
+                              </span>
+                            </div>
+                          );
+                        })}
                       </section>
 
                       <section className="space-y-2.5 rounded-xl border border-slate-200/80 bg-white p-5">
@@ -2233,7 +2515,9 @@ export function EmployerDashboard() {
                     {shortlistedRows.length}
                   </p>
                   <p className="mt-1 text-[10px] text-slate-400">
-                    No candidates shortlisted yet
+                    {shortlistedRows.length === 0
+                      ? 'No candidates shortlisted yet'
+                      : 'Active interview finalists'}
                   </p>
                 </div>
 
@@ -2340,9 +2624,7 @@ export function EmployerDashboard() {
                           <button
                             type="button"
                             onClick={() => {
-                              if (
-                                row.primaryAction === 'Confirm availability'
-                              ) {
+                              if (row.primaryAction === 'Confirm availability') {
                                 setShortlistedRows((prev) =>
                                   prev.map((item) =>
                                     item.id === row.id
@@ -2385,6 +2667,8 @@ export function EmployerDashboard() {
                   </div>
                 )}
               </section>
+
+              <EmployerJobsAndShortlistsSection jobs={employerJobOptions} />
             </div>
           )}
 
@@ -2652,3 +2936,5 @@ export function EmployerDashboard() {
     </div>
   );
 }
+
+export default EmployerDashboard;

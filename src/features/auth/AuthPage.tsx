@@ -1,4 +1,11 @@
-import { useEffect, useState, type FormEvent } from 'react';
+import {
+  useEffect,
+  useRef,
+  useState,
+  type ClipboardEvent,
+  type FormEvent,
+  type KeyboardEvent,
+} from 'react';
 import { Link, useNavigate, useLocation } from 'react-router-dom';
 import {
   Mail,
@@ -10,7 +17,6 @@ import {
   ChevronDown,
   FileCheck2,
   Compass,
-  ShieldCheck,
 } from 'lucide-react';
 import { useAuthSession } from '../../app/providers';
 import { BrandLogo } from '../../components/BrandLogo';
@@ -38,6 +44,22 @@ type AuthScreen =
   | 'check-email'
   | 'reset';
 
+const OTP_LENGTH = 6;
+
+function isUnverifiedEmailError(err: unknown): boolean {
+  if (!(err instanceof AuthApiError)) return false;
+  const code = (err.code || '').toUpperCase();
+  const msg = err.message.toLowerCase();
+  return (
+    err.status === 403 ||
+    code === 'EMAIL_NOT_VERIFIED' ||
+    code === 'UNVERIFIED_EMAIL' ||
+    code === 'ACCOUNT_NOT_VERIFIED' ||
+    msg.includes('not verified') ||
+    msg.includes('verify your email')
+  );
+}
+
 export function AuthPage() {
   const location = useLocation();
   const navigate = useNavigate();
@@ -57,7 +79,10 @@ export function AuthPage() {
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [resetCode, setResetCode] = useState('');
-  const [otpCode, setOtpCode] = useState('');
+  const [otpDigits, setOtpDigits] = useState<string[]>(() =>
+    Array(OTP_LENGTH).fill(''),
+  );
+  const otpRefs = useRef<Array<HTMLInputElement | null>>([]);
   const [rememberMe, setRememberMe] = useState(false);
   const [agreedToPledge, setAgreedToPledge] = useState(false);
   const [showPassword, setShowPassword] = useState(false);
@@ -67,6 +92,7 @@ export function AuthPage() {
   const [resentNotice, setResentNotice] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [isResendingOtp, setIsResendingOtp] = useState(false);
+  const [isResendingReset, setIsResendingReset] = useState(false);
 
   const activeScreen: AuthScreen =
     location.pathname === '/signup' && screen === 'signin'
@@ -79,13 +105,13 @@ export function AuthPage() {
     const searchParams = new URLSearchParams(location.search);
     const queryEmail = searchParams.get('email');
     const queryCode = searchParams.get('code') || searchParams.get('token');
-    if (queryEmail && !email) {
+    if (queryEmail) {
       setEmail(queryEmail);
     }
-    if (queryCode && !resetCode) {
+    if (queryCode) {
       setResetCode(queryCode);
     }
-  }, [location.search, email, resetCode]);
+  }, [location.search]);
 
   function switchScreen(next: AuthScreen, path?: string) {
     setError('');
@@ -122,6 +148,7 @@ export function AuthPage() {
         name: cleanName,
         track: selectedTrack || track || '',
         role: 'candidate',
+        emailVerified: true,
         rememberMe,
         authenticatedAt: new Date().toISOString(),
       }),
@@ -133,7 +160,7 @@ export function AuthPage() {
 
   function handleAuthError(
     err: unknown,
-    options?: { allowUnverifiedPrompt?: boolean },
+    options?: { openVerificationOnUnverified?: boolean },
   ) {
     if (err instanceof AuthApiError) {
       if (err.status === 429 || err.code === 'AUTH_RATE_LIMIT_EXCEEDED') {
@@ -143,17 +170,15 @@ export function AuthPage() {
         return;
       }
 
-      if (
-        options?.allowUnverifiedPrompt &&
-        (err.status === 403 || err.code === 'EMAIL_NOT_VERIFIED')
-      ) {
-        setOtpCode('');
+      if (options?.openVerificationOnUnverified && isUnverifiedEmailError(err)) {
+        setOtpDigits(Array(OTP_LENGTH).fill(''));
         setResentNotice(false);
-        setScreen('verify-email');
-        setStatusNotice(
-          'Your email is not verified yet. Enter the verification code sent to your inbox and your password to activate your account.',
-        );
         setError('');
+        setStatusNotice(
+          'Your email is not verified yet. Enter the 6-digit code sent to your inbox.',
+        );
+        setScreen('verify-email');
+        requestAnimationFrame(() => otpRefs.current[0]?.focus());
         return;
       }
 
@@ -201,7 +226,7 @@ export function AuthPage() {
         refresh,
       );
     } catch (err) {
-      handleAuthError(err, { allowUnverifiedPrompt: true });
+      handleAuthError(err, { openVerificationOnUnverified: true });
     } finally {
       setIsSubmitting(false);
     }
@@ -250,44 +275,16 @@ export function AuthPage() {
         }),
       );
 
-      const response = await registerAccount({
+      await registerAccount({
         full_name: fullName.trim(),
         email: email.trim(),
         password,
       });
 
-      const emailSent = Boolean(
-        response.verification_email_sent ??
-          response.verificationEmailSent ??
-          response.data?.verification_email_sent ??
-          response.data?.verificationEmailSent,
-      );
-
-      if (!emailSent) {
-        setOtpCode('');
-        setResentNotice(false);
-        setScreen('verify-email');
-        setStatusNotice(
-          'Account created. Enter your verification code and password below to verify your email.',
-        );
-      } else {
-        const loginRes = await loginAccount({
-          email: email.trim(),
-          password,
-        });
-        const loggedInUser = extractAuthUser(loginRes);
-        const token = extractAccessToken(loginRes);
-        const refresh = extractRefreshToken(loginRes);
-        const displayName =
-          loggedInUser?.name || loggedInUser?.full_name || fullName.trim();
-        completeCandidateSession(
-          displayName,
-          email.trim(),
-          token,
-          refresh,
-          savedTracks[0],
-        );
-      }
+      setOtpDigits(Array(OTP_LENGTH).fill(''));
+      setResentNotice(false);
+      setScreen('verify-email');
+      requestAnimationFrame(() => otpRefs.current[0]?.focus());
     } catch (err) {
       handleAuthError(err);
     } finally {
@@ -295,24 +292,18 @@ export function AuthPage() {
     }
   }
 
-  async function handleVerifyEmail(e: FormEvent) {
-    e.preventDefault();
-    if (isSubmitting) return;
+  async function submitVerificationCode(code: string) {
+    if (code.length !== OTP_LENGTH || isSubmitting) return;
 
     setError('');
+    setStatusNotice('');
 
     if (!email.trim()) {
-      setError('Please enter your email address.');
+      setError('Missing email address. Please go back and sign up again.');
       return;
     }
-    if (!otpCode.trim()) {
-      setError('Please enter the verification code sent to your email.');
-      return;
-    }
-    if (!password || password.length < 12) {
-      setError(
-        'Please enter your account password (at least 12 characters) to verify.',
-      );
+    if (!password) {
+      setError('Please enter your account password to verify your email.');
       return;
     }
 
@@ -320,7 +311,7 @@ export function AuthPage() {
     try {
       await verifyEmailOtp({
         email: email.trim(),
-        code: otpCode.trim(),
+        code,
         password,
       });
 
@@ -328,7 +319,6 @@ export function AuthPage() {
         email: email.trim(),
         password,
       });
-
       const loggedInUser = extractAuthUser(loginRes);
       const token = extractAccessToken(loginRes);
       const refresh = extractRefreshToken(loginRes);
@@ -339,11 +329,83 @@ export function AuthPage() {
         email.split('@')[0] ||
         'Candidate';
 
+      localStorage.removeItem('vettedsprint_pending_candidate');
       completeCandidateSession(displayName, email.trim(), token, refresh);
     } catch (err) {
       handleAuthError(err);
     } finally {
       setIsSubmitting(false);
+    }
+  }
+
+  async function handleVerifyEmail(e: FormEvent) {
+    e.preventDefault();
+    await submitVerificationCode(otpDigits.join(''));
+  }
+
+  function handleOtpChange(index: number, rawValue: string) {
+    const digits = rawValue.replace(/\D/g, '');
+    if (!digits) {
+      const next = [...otpDigits];
+      next[index] = '';
+      setOtpDigits(next);
+      return;
+    }
+
+    const next = [...otpDigits];
+    if (digits.length > 1) {
+      digits
+        .slice(0, OTP_LENGTH - index)
+        .split('')
+        .forEach((digit, offset) => {
+          next[index + offset] = digit;
+        });
+      setOtpDigits(next);
+      const focusIdx = Math.min(index + digits.length, OTP_LENGTH - 1);
+      otpRefs.current[focusIdx]?.focus();
+      const joined = next.join('');
+      if (joined.length === OTP_LENGTH) {
+        void submitVerificationCode(joined);
+      }
+      return;
+    }
+
+    next[index] = digits;
+    setOtpDigits(next);
+    if (index < OTP_LENGTH - 1) {
+      otpRefs.current[index + 1]?.focus();
+    }
+    const joined = next.join('');
+    if (joined.length === OTP_LENGTH) {
+      void submitVerificationCode(joined);
+    }
+  }
+
+  function handleOtpKeyDown(index: number, e: KeyboardEvent<HTMLInputElement>) {
+    if (e.key === 'Backspace' && !otpDigits[index] && index > 0) {
+      otpRefs.current[index - 1]?.focus();
+    } else if (e.key === 'ArrowLeft' && index > 0) {
+      otpRefs.current[index - 1]?.focus();
+    } else if (e.key === 'ArrowRight' && index < OTP_LENGTH - 1) {
+      otpRefs.current[index + 1]?.focus();
+    }
+  }
+
+  function handleOtpPaste(e: ClipboardEvent<HTMLInputElement>) {
+    e.preventDefault();
+    const pasted = e.clipboardData
+      .getData('text')
+      .replace(/\D/g, '')
+      .slice(0, OTP_LENGTH);
+    if (!pasted) return;
+    const next = Array(OTP_LENGTH).fill('');
+    pasted.split('').forEach((digit, idx) => {
+      next[idx] = digit;
+    });
+    setOtpDigits(next);
+    otpRefs.current[Math.min(pasted.length, OTP_LENGTH) - 1]?.focus();
+    if (pasted.length === OTP_LENGTH) {
+      void submitVerificationCode(pasted);
     }
   }
 
@@ -393,7 +455,7 @@ export function AuthPage() {
   }
 
   async function handleResendResetCode() {
-    if (isResendingOtp) return;
+    if (isResendingReset) return;
 
     setError('');
     setResentNotice(false);
@@ -403,14 +465,14 @@ export function AuthPage() {
       return;
     }
 
-    setIsResendingOtp(true);
+    setIsResendingReset(true);
     try {
       await forgotPassword({ email: email.trim() });
       setResentNotice(true);
     } catch (err) {
       handleAuthError(err);
     } finally {
-      setIsResendingOtp(false);
+      setIsResendingReset(false);
     }
   }
 
@@ -468,7 +530,9 @@ export function AuthPage() {
         <div className="mx-auto flex max-w-6xl items-center justify-between px-4 py-3.5 sm:px-6">
           <BrandLogo to="/" />
 
-          {isCheckEmailScreen || activeScreen === 'forgot' ? (
+          {activeScreen === 'verify-email' ||
+          isCheckEmailScreen ||
+          activeScreen === 'forgot' ? (
             <button
               type="button"
               onClick={() => switchScreen('signin', '/login')}
@@ -492,7 +556,7 @@ export function AuthPage() {
       {/* Main Centered Split Layout */}
       <main className="mx-auto flex min-h-[calc(100vh-57px)] max-w-5xl items-center justify-center px-4 py-8 sm:px-6 sm:py-10">
         <div className="grid w-full grid-cols-1 items-center gap-8 lg:grid-cols-12">
-          {/* Left Photo Card with Floating Bottom Pill (Hidden on Mobile) */}
+          {/* Left Photo Card */}
           <div className="hidden lg:col-span-6 lg:block">
             <div className="relative overflow-hidden rounded-2xl bg-slate-200 shadow-sm">
               {isSignUpScreen ? (
@@ -509,15 +573,15 @@ export function AuthPage() {
                       </span>
                       <div>
                         <p className="text-xs font-bold text-[#0F172A]">
-                          Prove Your Craft in 3–7 Days
+                          Verified Candidate Dossier
                         </p>
                         <p className="text-[10px] text-slate-500">
-                          Real work simulations · Global interviews
+                          AI-assisted rubric · Integrity checked
                         </p>
                       </div>
                     </div>
-                    <span className="rounded-full bg-[#0B7B71] px-3 py-1 text-[10px] font-semibold text-white">
-                      Verified
+                    <span className="rounded-full bg-[#1F53C4] px-3 py-1 text-[10px] font-semibold text-white">
+                      94/100
                     </span>
                   </div>
                 </>
@@ -885,145 +949,74 @@ export function AuthPage() {
               </div>
             )}
 
-            {/* SCREEN 2B: VERIFY EMAIL OTP */}
+            {/* SCREEN 2B: VERIFY EMAIL (6-DIGIT OTP) */}
             {activeScreen === 'verify-email' && (
-              <div className="rounded-2xl border border-slate-200/80 bg-white p-6 shadow-xs sm:p-8">
-                <div className="inline-flex items-center gap-1.5 rounded-full bg-[#E6F4F2] px-3 py-1 text-[10px] font-semibold text-[#0B7B71]">
-                  <ShieldCheck className="h-3.5 w-3.5" />
-                  Email verification
-                </div>
-                <h1 className="mt-3 text-xl font-bold text-[#0F172A]">
-                  Verify your email address
-                </h1>
-                <p className="mt-1 text-xs text-slate-500">
+              <form
+                onSubmit={handleVerifyEmail}
+                className="rounded-2xl border border-slate-200/80 bg-white px-6 py-12 text-center shadow-xs sm:px-10"
+              >
+                <h1 className="text-lg font-bold text-[#0F172A]">Verify your email</h1>
+                <p className="mx-auto mt-1.5 max-w-[260px] text-xs leading-relaxed text-slate-500">
                   {statusNotice ||
-                    (email
-                      ? `Enter the verification code sent to ${email} and your password to activate your account.`
-                      : 'Enter your email address, verification code, and password to activate your account.')}
+                    'Check your inbox we have sent a verification code to'}{' '}
+                  <span className="font-medium text-slate-700">
+                    {email || 'johndoe@gmail.com'}
+                  </span>
                 </p>
 
                 {error && (
-                  <div className="mt-4 flex items-center gap-2 rounded-lg border border-red-300 bg-red-50/70 px-3.5 py-2 text-xs text-red-700">
-                    <AlertCircle className="h-4 w-4 shrink-0" />
+                  <div className="mt-4 flex items-center justify-center gap-1.5 rounded-lg border border-red-300 bg-red-50 px-3 py-2 text-xs text-red-700">
+                    <AlertCircle className="h-3.5 w-3.5 shrink-0" />
                     <span>{error}</span>
                   </div>
                 )}
 
                 {resentNotice && email && (
                   <p className="mt-3 text-[11px] font-medium text-[#0B7B71]">
-                    A verification code has been sent to {email}.
+                    A new verification code has been sent to {email}.
                   </p>
                 )}
 
-                <form
-                  onSubmit={handleVerifyEmail}
-                  autoComplete="off"
-                  className="mt-4 space-y-3.5"
+                <div
+                  className="mt-7 flex items-center justify-center gap-2"
+                  onPaste={handleOtpPaste}
                 >
-                  <div>
-                    <label
-                      htmlFor="verify-email"
-                      className="block text-xs font-semibold text-[#0F172A]"
-                    >
-                      Email address
-                    </label>
-                    <div className="relative mt-1">
-                      <Mail className="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-slate-400" />
-                      <input
-                        id="verify-email"
-                        type="email"
-                        autoComplete="off"
-                        placeholder="johndoe@gmail.com"
-                        value={email}
-                        onChange={(e) => setEmail(e.target.value)}
-                        className="w-full rounded-[6px] border border-slate-200 bg-[#F1F3F5] py-2 pr-3.5 pl-9 text-xs text-[#0F172A] placeholder:text-slate-400 focus:border-[#0B7B71] focus:bg-white focus:outline-none"
-                      />
-                    </div>
-                  </div>
-
-                  <div>
-                    <label
-                      htmlFor="verify-otp"
-                      className="block text-xs font-semibold text-[#0F172A]"
-                    >
-                      Verification code (OTP)
-                    </label>
+                  {otpDigits.map((digit, index) => (
                     <input
-                      id="verify-otp"
+                      key={index}
+                      ref={(el) => {
+                        otpRefs.current[index] = el;
+                      }}
                       type="text"
                       inputMode="numeric"
-                      autoComplete="off"
-                      placeholder="Enter 6-digit code"
-                      value={otpCode}
-                      onChange={(e) => setOtpCode(e.target.value)}
-                      className="mt-1 w-full rounded-[6px] border border-slate-200 bg-[#F1F3F5] px-3.5 py-2 text-xs text-[#0F172A] placeholder:text-slate-400 focus:border-[#0B7B71] focus:bg-white focus:outline-none"
+                      maxLength={1}
+                      aria-label={`Verification digit ${index + 1}`}
+                      value={digit}
+                      onChange={(e) => handleOtpChange(index, e.target.value)}
+                      onKeyDown={(e) => handleOtpKeyDown(index, e)}
+                      className="h-10 w-9 rounded-md border border-slate-200 bg-[#EDF2EF] text-center text-sm font-semibold text-[#0F172A] transition-colors focus:border-[#0B7B71] focus:bg-white focus:outline-none"
                     />
-                  </div>
-
-                  <div>
-                    <label
-                      htmlFor="verify-password"
-                      className="block text-xs font-semibold text-[#0F172A]"
-                    >
-                      Account password
-                    </label>
-                    <div className="relative mt-1">
-                      <Lock className="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-slate-400" />
-                      <input
-                        id="verify-password"
-                        type={showPassword ? 'text' : 'password'}
-                        autoComplete="new-password"
-                        placeholder="At least 12 characters"
-                        value={password}
-                        onChange={(e) => setPassword(e.target.value)}
-                        className="w-full rounded-[6px] border border-slate-200 bg-[#F1F3F5] py-2 pr-10 pl-9 text-xs text-[#0F172A] placeholder:text-slate-400 focus:border-[#0B7B71] focus:bg-white focus:outline-none"
-                      />
-                      <button
-                        type="button"
-                        onClick={() => setShowPassword((prev) => !prev)}
-                        aria-label={showPassword ? 'Hide password' : 'Show password'}
-                        className="absolute top-1/2 right-3 -translate-y-1/2 text-slate-500 hover:text-slate-700"
-                      >
-                        {showPassword ? (
-                          <EyeOff className="h-4 w-4" />
-                        ) : (
-                          <Eye className="h-4 w-4" />
-                        )}
-                      </button>
-                    </div>
-                    <p className="mt-1 text-[10px] text-slate-500">
-                      At least 12 characters.
-                    </p>
-                  </div>
-
-                  <button
-                    type="submit"
-                    disabled={isSubmitting}
-                    className="w-full rounded-[6px] bg-[#0B7B71] py-2.5 text-xs font-semibold text-white transition-colors hover:bg-[#09645C] disabled:opacity-60"
-                  >
-                    {isSubmitting ? 'Verifying...' : 'Verify email & sign in'}
-                  </button>
-                </form>
-
-                <div className="mt-4 flex items-center justify-between text-[11px] text-slate-600">
-                  <button
-                    type="button"
-                    onClick={handleResendOtp}
-                    disabled={isResendingOtp}
-                    className="font-semibold text-[#1F53C4] hover:underline disabled:opacity-60"
-                  >
-                    {isResendingOtp ? 'Sending code...' : 'Resend code'}
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => switchScreen('signin', '/login')}
-                    className="font-medium text-slate-600 hover:text-slate-900"
-                  >
-                    Back to Sign in
-                  </button>
+                  ))}
                 </div>
-              </div>
+
+                <p className="mt-6 text-xs text-slate-500">
+                  Didn&apos;t get it?{' '}
+                  <button
+                    type="button"
+                    disabled={isResendingOtp}
+                    onClick={handleResendOtp}
+                    className="font-semibold text-[#0F172A] hover:underline disabled:opacity-60"
+                  >
+                    {isResendingOtp ? 'Resending...' : 'Resend link'}
+                  </button>
+                </p>
+
+                {isSubmitting && (
+                  <p className="mt-3 text-[11px] font-medium text-[#0B7B71]">
+                    Verifying your account...
+                  </p>
+                )}
+              </form>
             )}
 
             {/* SCREEN 3: FORGOT PASSWORD (ENTER EMAIL) */}
@@ -1107,11 +1100,11 @@ export function AuthPage() {
                   Didn&apos;t get it?{' '}
                   <button
                     type="button"
-                    disabled={isResendingOtp}
+                    disabled={isResendingReset}
                     onClick={handleResendResetCode}
                     className="font-bold text-[#0F172A] hover:text-[#0B7B71] disabled:opacity-60"
                   >
-                    {isResendingOtp ? 'Resending...' : 'Resend code'}
+                    {isResendingReset ? 'Resending...' : 'Resend code'}
                   </button>
                 </p>
 
