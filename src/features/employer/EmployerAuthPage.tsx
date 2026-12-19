@@ -14,7 +14,6 @@ import {
   EyeOff,
   Lock,
   Mail,
-  MailCheck,
   Users,
 } from 'lucide-react';
 import { useAuthSession } from '../../app/providers';
@@ -40,6 +39,7 @@ type EmployerAuthMode =
   | 'verify-email'
   | 'login'
   | 'forgot-password'
+  | 'verify-reset-code'
   | 'reset-password';
 
 type ExtendedEmployerUser = NonNullable<AuthResponse['user']> & {
@@ -69,6 +69,11 @@ const EMPLOYER_HERO_IMAGE_URL =
 
 function normalizeEmail(email: string | null | undefined): string {
   return (email ?? '').trim().toLowerCase();
+}
+
+function codeToDigits(code: string): string[] {
+  const digits = code.replace(/\D/g, '').slice(0, OTP_LENGTH).split('');
+  return Array.from({ length: OTP_LENGTH }, (_, idx) => digits[idx] ?? '');
 }
 
 function markVerifiedEmployerEmail(email: string): void {
@@ -156,6 +161,9 @@ function resolveMode(pathname: string): EmployerAuthMode {
   if (pathname.startsWith('/employer/verify-email')) return 'verify-email';
   if (pathname.startsWith('/employer/signup')) return 'signup';
   if (pathname.startsWith('/employer/forgot-password')) return 'forgot-password';
+  if (pathname.startsWith('/employer/verify-reset-code')) {
+    return 'verify-reset-code';
+  }
   if (pathname.startsWith('/employer/reset-password')) return 'reset-password';
   return 'login';
 }
@@ -187,6 +195,10 @@ export function EmployerAuthPage() {
   const [companyName, setCompanyName] = useState('');
   const [industry, setIndustry] = useState('');
   const [resetCode, setResetCode] = useState('');
+  const [resetOtpDigits, setResetOtpDigits] = useState<string[]>(() =>
+    Array(OTP_LENGTH).fill(''),
+  );
+  const resetOtpRefs = useRef<Array<HTMLInputElement | null>>([]);
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
@@ -197,7 +209,6 @@ export function EmployerAuthPage() {
   const [isResending, setIsResending] = useState(false);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const [infoBanner, setInfoBanner] = useState<string | null>(null);
-  const [resetEmailSent, setResetEmailSent] = useState(false);
 
   const [otpDigits, setOtpDigits] = useState<string[]>(() =>
     Array(OTP_LENGTH).fill(''),
@@ -211,7 +222,6 @@ export function EmployerAuthPage() {
     setMode(nextMode);
     setErrorBanner(null);
     setInfoBanner(null);
-    setResetEmailSent(false);
     setShowPassword(false);
     setShowConfirmPassword(false);
     setConfirmPassword('');
@@ -224,6 +234,7 @@ export function EmployerAuthPage() {
     }
     if (queryCode) {
       setResetCode(queryCode);
+      setResetOtpDigits(codeToDigits(queryCode));
     }
 
     if (nextMode === 'verify-email') {
@@ -544,6 +555,85 @@ export function EmployerAuthPage() {
     }
   }
 
+  function syncResetCode(digits: string[]) {
+    setResetOtpDigits(digits);
+    setResetCode(digits.join(''));
+  }
+
+  function handleResetOtpChange(index: number, rawValue: string) {
+    const digits = rawValue.replace(/\D/g, '');
+    if (!digits) {
+      const next = [...resetOtpDigits];
+      next[index] = '';
+      syncResetCode(next);
+      return;
+    }
+
+    const next = [...resetOtpDigits];
+    if (digits.length > 1) {
+      digits
+        .slice(0, OTP_LENGTH - index)
+        .split('')
+        .forEach((digit, offset) => {
+          next[index + offset] = digit;
+        });
+      syncResetCode(next);
+      resetOtpRefs.current[
+        Math.min(index + digits.length, OTP_LENGTH - 1)
+      ]?.focus();
+      return;
+    }
+
+    next[index] = digits;
+    syncResetCode(next);
+    if (index < OTP_LENGTH - 1) {
+      resetOtpRefs.current[index + 1]?.focus();
+    }
+  }
+
+  function handleResetOtpKeyDown(
+    index: number,
+    e: KeyboardEvent<HTMLInputElement>,
+  ) {
+    if (e.key === 'Backspace' && !resetOtpDigits[index] && index > 0) {
+      resetOtpRefs.current[index - 1]?.focus();
+    } else if (e.key === 'ArrowLeft' && index > 0) {
+      resetOtpRefs.current[index - 1]?.focus();
+    } else if (e.key === 'ArrowRight' && index < OTP_LENGTH - 1) {
+      resetOtpRefs.current[index + 1]?.focus();
+    }
+  }
+
+  function handleResetOtpPaste(e: ClipboardEvent<HTMLInputElement>) {
+    e.preventDefault();
+    const pasted = e.clipboardData
+      .getData('text')
+      .replace(/\D/g, '')
+      .slice(0, OTP_LENGTH);
+    if (!pasted) return;
+    const next = codeToDigits(pasted);
+    syncResetCode(next);
+    resetOtpRefs.current[Math.min(pasted.length, OTP_LENGTH) - 1]?.focus();
+  }
+
+  async function handleResendResetCode() {
+    const targetEmail = normalizeEmail(workEmail);
+    if (!targetEmail || isResending) return;
+
+    setErrorBanner(null);
+    setInfoBanner(null);
+    setIsResending(true);
+
+    try {
+      await forgotPassword({ email: targetEmail });
+      setInfoBanner('A new 6-digit reset code has been sent to your inbox.');
+    } catch (err) {
+      handleAuthError(err);
+    } finally {
+      setIsResending(false);
+    }
+  }
+
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();
     if (isSubmitting) return;
@@ -677,15 +767,24 @@ export function EmployerAuthPage() {
     }
 
     if (mode === 'forgot-password') {
-      if (!workEmail.trim()) {
+      const normalizedEmail = normalizeEmail(workEmail);
+      if (!normalizedEmail) {
         setErrorBanner('Enter your work email address to receive a reset code.');
         return;
       }
 
       setIsSubmitting(true);
       try {
-        await forgotPassword({ email: normalizeEmail(workEmail) });
-        setResetEmailSent(true);
+        await forgotPassword({ email: normalizedEmail });
+        syncResetCode(Array(OTP_LENGTH).fill(''));
+        setInfoBanner(
+          `If eligible, we sent a 6-digit reset code to ${normalizedEmail}.`,
+        );
+        setMode('verify-reset-code');
+        navigate(
+          `/employer/verify-reset-code?email=${encodeURIComponent(normalizedEmail)}`,
+        );
+        requestAnimationFrame(() => resetOtpRefs.current[0]?.focus());
       } catch (err) {
         handleAuthError(err);
       } finally {
@@ -694,13 +793,40 @@ export function EmployerAuthPage() {
       return;
     }
 
+    if (mode === 'verify-reset-code') {
+      const normalizedEmail = normalizeEmail(workEmail);
+      const normalizedCode = (resetOtpDigits.join('') || resetCode).trim();
+
+      if (!normalizedEmail) {
+        setErrorBanner('Missing work email. Please start from forgot password.');
+        return;
+      }
+      if (normalizedCode.length !== OTP_LENGTH) {
+        setErrorBanner('Please enter the 6-digit reset code sent to your email.');
+        return;
+      }
+
+      setResetCode(normalizedCode);
+      setPassword('');
+      setConfirmPassword('');
+      setMode('reset-password');
+      navigate(
+        `/employer/reset-password?email=${encodeURIComponent(normalizedEmail)}`,
+      );
+      return;
+    }
+
     if (mode === 'reset-password') {
-      if (!workEmail.trim()) {
+      const normalizedEmail = normalizeEmail(workEmail);
+      const normalizedCode = (resetOtpDigits.join('') || resetCode).trim();
+
+      if (!normalizedEmail) {
         setErrorBanner('Please enter your work email address.');
         return;
       }
-      if (!resetCode.trim()) {
-        setErrorBanner('Please enter the reset code sent to your email.');
+      if (normalizedCode.length !== OTP_LENGTH) {
+        setErrorBanner('Please verify your 6-digit reset code first.');
+        setMode('verify-reset-code');
         return;
       }
       if (!password || password.length < 12) {
@@ -715,13 +841,13 @@ export function EmployerAuthPage() {
       setIsSubmitting(true);
       try {
         await resetAccountPassword({
-          email: normalizeEmail(workEmail),
-          code: resetCode.trim(),
+          email: normalizedEmail,
+          code: normalizedCode,
           new_password: password,
         });
         setPassword('');
         setConfirmPassword('');
-        setResetCode('');
+        syncResetCode(Array(OTP_LENGTH).fill(''));
         navigate('/employer/login');
       } catch (err) {
         handleAuthError(err);
@@ -733,10 +859,16 @@ export function EmployerAuthPage() {
 
   return (
     <div className="min-h-screen bg-[#E8EEF8] text-[#0F172A]">
-      {/* Top Bar */}
-      <header className="flex h-14 items-center justify-between border-b border-slate-200/80 bg-white px-6 sm:px-10">
+      {/* Fixed Top Bar */}
+      <header
+        style={{ position: 'fixed', top: 0, left: 0, right: 0, zIndex: 50 }}
+        className="flex h-14 w-full items-center justify-between border-b border-slate-200/80 bg-white/95 px-6 backdrop-blur sm:px-10"
+      >
         <BrandLogo to="/" />
-        {mode === 'verify-email' ? (
+        {mode === 'verify-email' ||
+        mode === 'forgot-password' ||
+        mode === 'verify-reset-code' ||
+        mode === 'reset-password' ? (
           <Link
             to="/employer/login"
             onClick={() => {
@@ -761,7 +893,7 @@ export function EmployerAuthPage() {
       </header>
 
       {/* Centered Split Auth Container */}
-      <main className="mx-auto flex min-h-[calc(100vh-3.5rem)] max-w-5xl items-center justify-center px-4 py-8 sm:px-6">
+      <main className="mx-auto flex min-h-screen max-w-5xl items-center justify-center px-4 pt-20 pb-8 sm:px-6">
         <div className="grid w-full max-w-[920px] grid-cols-1 gap-6 md:grid-cols-12 md:items-stretch">
           {/* Left Photo Card */}
           <div className="relative hidden min-h-[540px] overflow-hidden rounded-2xl border border-slate-200/70 bg-slate-900 shadow-sm md:col-span-6 md:flex md:flex-col md:justify-end">
@@ -1185,7 +1317,9 @@ export function EmployerAuthPage() {
                     disabled={isSubmitting}
                     className="mt-1 w-full rounded-lg bg-[#1F53C4] py-2.5 text-xs font-semibold text-white transition-colors hover:bg-[#1944A3] disabled:opacity-60"
                   >
-                    {isSubmitting ? 'Signing in...' : 'Sign in to employer portal'}
+                    {isSubmitting
+                      ? 'Signing in...'
+                      : 'Sign in to employer portal'}
                   </button>
                 </form>
 
@@ -1212,7 +1346,7 @@ export function EmployerAuthPage() {
               </div>
             )}
 
-            {mode === 'forgot-password' && !resetEmailSent && (
+            {mode === 'forgot-password' && (
               <div>
                 <span className="inline-block rounded bg-[#1F53C4] px-2.5 py-0.5 text-[10px] font-semibold text-white">
                   Employer portal
@@ -1221,8 +1355,8 @@ export function EmployerAuthPage() {
                   Reset password
                 </h1>
                 <p className="mt-1 text-xs leading-relaxed text-slate-500">
-                  Enter your registered work email and we&apos;ll send a reset
-                  code for your employer account.
+                  Enter your registered work email and we&apos;ll send a 6-digit
+                  reset code for your employer account.
                 </p>
 
                 {errorBanner && (
@@ -1267,7 +1401,9 @@ export function EmployerAuthPage() {
                     disabled={isSubmitting}
                     className="w-full rounded-lg bg-[#1F53C4] py-2.5 text-xs font-semibold text-white transition-colors hover:bg-[#1944A3] disabled:opacity-60"
                   >
-                    {isSubmitting ? 'Sending code...' : 'Send reset code'}
+                    {isSubmitting
+                      ? 'Sending code...'
+                      : 'Send 6-digit reset code'}
                   </button>
                 </form>
 
@@ -1282,49 +1418,75 @@ export function EmployerAuthPage() {
               </div>
             )}
 
-            {mode === 'forgot-password' && resetEmailSent && (
-              <div className="space-y-3 text-center">
-                <div className="mx-auto flex h-10 w-10 items-center justify-center rounded-full bg-[#DCECE9] text-[#0B7B71]">
-                  <MailCheck className="h-5 w-5" />
-                </div>
+            {mode === 'verify-reset-code' && (
+              <form onSubmit={handleSubmit} className="py-4 text-center">
                 <h1 className="text-lg font-bold tracking-tight text-[#0F172A]">
-                  Check your email
+                  Verify reset code
                 </h1>
-                <p className="text-xs leading-relaxed text-slate-500">
-                  If eligible, we sent a password reset code to{' '}
-                  <span className="font-semibold text-[#0F172A]">
-                    {workEmail || 'johndoe@gmail.com'}
-                  </span>
-                  . Enter the code to set a new password.
+                <p className="mx-auto mt-1.5 max-w-[270px] text-[11px] leading-relaxed text-slate-500">
+                  {infoBanner ||
+                    'Enter the 6-digit reset code sent to'}{' '}
+                  {workEmail && (
+                    <span className="font-medium text-slate-700">
+                      {workEmail}
+                    </span>
+                  )}
                 </p>
 
-                <div className="space-y-2 pt-2">
-                  <Link
-                    to={`/employer/reset-password${
-                      workEmail.trim()
-                        ? `?email=${encodeURIComponent(normalizeEmail(workEmail))}`
-                        : ''
-                    }`}
-                    className="block w-full rounded-lg bg-[#1F53C4] py-2.5 text-xs font-semibold text-white hover:bg-[#1944A3]"
+                {errorBanner && (
+                  <div
+                    role="alert"
+                    className="mt-3 flex items-center justify-center gap-1.5 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-[11px] font-medium text-red-700"
                   >
-                    Enter reset code
-                  </Link>
+                    <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+                    <span>{errorBanner}</span>
+                  </div>
+                )}
+
+                <div
+                  className="mt-6 flex items-center justify-center gap-2"
+                  onPaste={handleResetOtpPaste}
+                >
+                  {resetOtpDigits.map((digit, index) => (
+                    <input
+                      key={index}
+                      ref={(el) => {
+                        resetOtpRefs.current[index] = el;
+                      }}
+                      type="text"
+                      inputMode="numeric"
+                      maxLength={1}
+                      aria-label={`Employer reset digit ${index + 1}`}
+                      value={digit}
+                      onChange={(e) =>
+                        handleResetOtpChange(index, e.target.value)
+                      }
+                      onKeyDown={(e) => handleResetOtpKeyDown(index, e)}
+                      className="h-10 w-9 rounded-md border border-slate-200 bg-[#EDF1EF] text-center text-sm font-semibold text-[#0F172A] transition-colors focus:border-[#1F53C4] focus:bg-white focus:outline-none"
+                    />
+                  ))}
+                </div>
+
+                <button
+                  type="submit"
+                  disabled={resetOtpDigits.join('').length !== OTP_LENGTH}
+                  className="mt-5 w-full rounded-lg bg-[#1F53C4] py-2.5 text-xs font-semibold text-white transition-colors hover:bg-[#1944A3] disabled:opacity-50"
+                >
+                  Continue to set password
+                </button>
+
+                <p className="mt-5 text-[11px] text-slate-500">
+                  Didn&apos;t get it?{' '}
                   <button
                     type="button"
-                    disabled={isSubmitting}
-                    onClick={() => setResetEmailSent(false)}
-                    className="w-full py-1 text-[11px] font-semibold text-[#1F53C4] hover:underline disabled:opacity-60"
+                    disabled={isResending}
+                    onClick={() => void handleResendResetCode()}
+                    className="font-semibold text-[#0F172A] hover:underline disabled:opacity-50"
                   >
-                    Resend reset code
+                    {isResending ? 'Resending...' : 'Resend code'}
                   </button>
-                  <Link
-                    to="/employer/login"
-                    className="block w-full py-1 text-[11px] font-semibold text-slate-600 hover:underline"
-                  >
-                    Back to sign in
-                  </Link>
-                </div>
-              </div>
+                </p>
+              </form>
             )}
 
             {mode === 'reset-password' && (
@@ -1336,7 +1498,11 @@ export function EmployerAuthPage() {
                   Set new password
                 </h1>
                 <p className="mt-1 text-xs text-slate-500">
-                  Enter your work email, reset code, and a new password.
+                  Create a new password for{' '}
+                  <span className="font-medium text-slate-700">
+                    {workEmail || 'your employer account'}
+                  </span>
+                  .
                 </p>
 
                 {errorBanner && (
@@ -1354,47 +1520,6 @@ export function EmployerAuthPage() {
                   autoComplete="off"
                   className="mt-4 space-y-3"
                 >
-                  <div>
-                    <label
-                      htmlFor="employer-reset-email"
-                      className="block text-[11px] font-semibold text-slate-700"
-                    >
-                      Work email
-                    </label>
-                    <div className="relative mt-1">
-                      <Mail className="pointer-events-none absolute top-1/2 left-3 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
-                      <input
-                        id="employer-reset-email"
-                        type="email"
-                        required
-                        autoComplete="off"
-                        value={workEmail}
-                        onChange={(e) => setWorkEmail(e.target.value)}
-                        placeholder="johndoe@gmail.com"
-                        className="w-full rounded-lg border border-slate-200 bg-[#F8FAFC] py-2 pr-3 pl-9 text-xs text-[#0F172A] placeholder:text-slate-400 focus:border-[#1F53C4] focus:bg-white focus:outline-none"
-                      />
-                    </div>
-                  </div>
-
-                  <div>
-                    <label
-                      htmlFor="employer-reset-code"
-                      className="block text-[11px] font-semibold text-slate-700"
-                    >
-                      Reset code
-                    </label>
-                    <input
-                      id="employer-reset-code"
-                      type="text"
-                      required
-                      autoComplete="off"
-                      value={resetCode}
-                      onChange={(e) => setResetCode(e.target.value)}
-                      placeholder="Enter 6-digit reset code"
-                      className="mt-1 w-full rounded-lg border border-slate-200 bg-[#F8FAFC] px-3 py-2 text-xs text-[#0F172A] placeholder:text-slate-400 focus:border-[#1F53C4] focus:bg-white focus:outline-none"
-                    />
-                  </div>
-
                   <div>
                     <label
                       htmlFor="employer-reset-password"
@@ -1482,9 +1607,21 @@ export function EmployerAuthPage() {
                   >
                     {isSubmitting ? 'Updating password...' : 'Update password'}
                   </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setErrorBanner(null);
+                      setMode('verify-reset-code');
+                      requestAnimationFrame(() => resetOtpRefs.current[0]?.focus());
+                    }}
+                    className="w-full py-1 text-[11px] font-medium text-slate-600 hover:text-[#0F172A]"
+                  >
+                    Change verification code
+                  </button>
                 </form>
 
-                <p className="mt-4 text-center text-[11px]">
+                <p className="mt-3 text-center text-[11px]">
                   <Link
                     to="/employer/login"
                     className="font-semibold text-[#1F53C4] hover:underline"
@@ -1500,5 +1637,3 @@ export function EmployerAuthPage() {
     </div>
   );
 }
-
-export default EmployerAuthPage;

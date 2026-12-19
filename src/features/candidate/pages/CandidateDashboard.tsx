@@ -1,624 +1,261 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useLocation, useNavigate, useParams } from 'react-router-dom';
 import {
-  LayoutGrid,
-  Briefcase,
-  ClipboardCheck,
-  Code2,
-  FileText,
-  User,
-  Play,
-  Search,
-  LogOut,
   ArrowLeft,
+  Briefcase,
   Check,
-  Plus,
+  CheckCircle2,
+  ChevronDown,
+  ClipboardCheck,
   Download,
+  LogOut,
+  Menu,
+  Play,
+  Plus,
+  Search,
+  ShieldCheck,
   ThumbsUp,
   TrendingUp,
-  ChevronDown,
-  ShieldCheck,
-  CheckCircle2,
+  X,
 } from 'lucide-react';
 import { BrandLogo } from '../../../components/BrandLogo';
+import { submissionsApi } from '../../../api/submissionsApi';
+import { tasksApi, type TaskRecord } from '../../../api/tasksApi';
+import { mergeCandidateSubmissions } from '../../../utils/mergeCandidateSubmissions';
+import {
+  getRemoteTaskId,
+  mapTaskRecordToJobOpening,
+  mergeEmployerTasks,
+  type VersionedJobOpening,
+} from '../../../utils/mergeEmployerTasks';
 import {
   ALL_TRACKS,
+  EMPLOYER_JOBS_UPDATED_EVENT,
+  JOB_OPENINGS,
+  LOCATION_TIMEZONE_OPTIONS,
+  NAV_ITEMS,
+  TRACK_FILTERS,
+  formatDurationMinutes,
+  formatTimer,
   getCandidateTracks,
-  saveCandidateTracks,
-  type TrackOption,
-} from '../../../utils/candidateTracks';
-import { useAssessmentTelemetry } from '../../../hooks/useAssessmentTelemetry';
-import { prepareCandidateSprintLaunch } from '../../../utils/publishedSprintBrief';
-import {
+  getInitials,
+  getSubmittedSprintIds,
+  isSubmissionReportPublished,
+  mergeEmployerJobOpenings,
+  normalizeTrackFilter,
+  prepareCandidateSprintLaunch,
   readAllSprintSubmissions,
+  readStoredAuth,
+  resolveNavFromLocation,
+  resolveTrackOptionKey,
+  resolveTrackOptionLabel,
+  saveCandidateTracks,
   saveSprintSubmission,
   SUBMISSIONS_UPDATED_EVENT,
+  type AssessmentFilter,
+  type AssessmentHistoryItem,
+  type AssessmentRowItem,
+  type CandidateNavState,
+  type CriterionScore,
+  type FeedbackReportRecord,
+  type JobOpeningItem,
+  type NavSection,
   type SprintSubmissionRecord,
-} from '../../../utils/sprintSubmissions';
+  type StoredAuthRecord,
+  type TrackOption,
+  type VerifiedSprintItem,
+} from '../../../utils/candidateTracks';
+import { useAssessmentTelemetry } from '../../../hooks/useAssessmentTelemetry';
 
-type NavSection =
-  | 'dashboard'
-  | 'job-openings'
-  | 'assessments'
-  | 'workspace'
-  | 'feedback-report'
-  | 'profile';
-
-interface CandidateNavState {
-  section?: NavSection;
-  activeTab?: NavSection;
-  workspaceBlockedNotice?: string;
+function normalizeFingerprintText(value?: string): string {
+  return (value ?? '').trim().toLowerCase().replace(/\s+/g, ' ');
 }
 
-type TrackFilter =
-  | 'All roles'
-  | 'Backend'
-  | 'Frontend'
-  | 'UI/UX'
-  | 'Data Analysis'
-  | 'Product'
-  | 'Cybersecurity'
-  | 'DevOps & Cloud'
-  | 'Virtual Assistance'
-  | 'HR'
-  | 'QA & Testing'
-  | 'Operations';
-
-type NormalizedTrack = Exclude<TrackFilter, 'All roles'> | 'General';
-
-type AssessmentFilter = 'All' | 'In Progress' | 'In Review' | 'Verified';
-
-interface StoredAuthRecord {
-  id?: string;
-  candidateId?: string;
-  memberId?: string;
-  name?: string;
-  email?: string;
-  track?: string;
-  tracks?: string[];
-  demonstratedSkills?: string[];
-  location?: string;
+function normalizeFingerprintList(items?: string[]): string[] {
+  return (items ?? [])
+    .map((item) => normalizeFingerprintText(item))
+    .filter(Boolean)
+    .sort();
 }
 
-interface CriterionScore {
-  label: string;
-  weight: string;
-  score: number;
-  maxScore: number;
-  note: string;
-  barColor: 'teal' | 'blue';
-}
-
-interface FeedbackReportRecord {
-  id: string;
-  dropdownLabel: string;
-  breadcrumbTrail: string;
-  overallScore: number;
-  badgeText: string;
-  title: string;
-  metaSummary: string;
-  criteriaCountLabel: string;
-  criteria: CriterionScore[];
-  strengths: string;
-  improvements: string;
-  submissionMethod: string;
-  submissionDetail: string;
-  sessionChecks: string[];
-  submittedExplanation: string;
-}
-
-interface AssessmentHistoryItem {
-  id: string;
-  reportId: string;
-  title: string;
-  versionAndDate: string;
-  track: string;
-  timeSpent: string;
-  scoreLabel: string;
-  scoreVariant: 'verified-teal' | 'verified-blue' | 'pending';
-  status: 'Verified' | 'In Review';
-  actionLabel: 'View report' | 'View task';
-  summary: string;
-}
-
-interface AssessmentRowItem {
-  id: string;
-  sprintId: string;
-  reportId: string;
-  status: 'In Progress' | 'In Review' | 'Verified';
-  statusPillTone: 'mint' | 'slate' | 'blue';
-  categoryAndCompany: string;
-  scoreBadge?: string;
-  scoreBadgeTone?: 'teal' | 'blue';
-  title: string;
-  metaLine: string;
-  actionLabel: 'Resume sprint' | 'View submission' | 'View feedback';
-  actionTone: 'teal' | 'lavender' | 'mint';
-  submissionSummary: string;
-  submittedAt?: string;
-  durationLabel?: string;
-  deliverablesNote?: string;
-  reviewerNote?: string;
-}
-
-interface StarterResource {
-  file: string;
-  tag: string;
-}
-
-interface RubricCriterion {
-  title: string;
-  weight: string;
-  description: string;
-}
-
-interface JobOpeningItem {
-  id: string;
-  sprintId: string;
-  title: string;
-  companyAndLocation: string;
-  compensation: string;
-  applicantsCount: number;
-  track: NormalizedTrack;
-  trackLabel: string;
-  trackBadge: string;
-  durationLabel: string;
-  description: string;
-  sprintName: string;
-  sprintBadge: string;
-  sprintBadgeTone: 'teal' | 'slate';
-  instructions: string[];
-  starterResources: StarterResource[];
-  rubric: RubricCriterion[];
-}
-
-interface VerifiedSprintItem {
-  id: string;
-  reportId: string;
-  title: string;
-  subtitle: string;
-  scoreLabel: string;
-  badgeTone: 'teal' | 'blue';
-}
-
-interface EmployerPostedListMeta {
-  id?: string;
-  jobId?: string;
-  sprintId?: string;
-  status?: string;
-  accessOpen?: boolean;
-  applicantsCount?: number;
-}
-
-interface PublishedEmployerJobBrief {
-  id?: string;
-  jobId?: string;
-  sprintId?: string;
-  title?: string;
-  roleTitle?: string;
-  company?: string;
-  companyName?: string;
-  location?: string;
-  companyAndLocation?: string;
-  compensation?: string;
-  applicantsCount?: number;
-  track?: string;
-  trackLabel?: string;
-  durationLabel?: string;
-  description?: string;
-  sprintName?: string;
-  sprintBadge?: string;
-  sprintBadgeTone?: 'teal' | 'slate';
-  status?: string;
-  accessOpen?: boolean;
-  instructions?: string[];
-  starterResources?: StarterResource[];
-  rubric?: RubricCriterion[];
-}
-
-const LOCATION_TIMEZONE_OPTIONS = [
-  'Lagos, Nigeria (UTC+1 / WAT)',
-  'Abuja, Nigeria (UTC+1 / WAT)',
-  'Nairobi, Kenya (UTC+3 / EAT)',
-  'Accra, Ghana (UTC+0 / GMT)',
-  'Cape Town, South Africa (UTC+2 / SAST)',
-  'London, United Kingdom (UTC+0 / GMT)',
-  'Berlin, Germany (UTC+1 / CET)',
-  'Toronto, Canada (UTC-5 / EST)',
-  'New York, USA (UTC-5 / EST)',
-  'San Francisco, USA (UTC-8 / PST)',
-] as const;
-
-const EMPLOYER_JOBS_STORAGE_KEY = 'vettedsprint_employer_jobs_by_id';
-const EMPLOYER_POSTED_LISTS_STORAGE_KEY =
-  'vettedsprint_employer_posted_lists_by_id';
-const EMPLOYER_JOBS_UPDATED_EVENT = 'vettedsprint:employer-jobs-updated';
-
-const JOB_OPENINGS: JobOpeningItem[] = [];
-
-const TRACK_FILTERS: TrackFilter[] = [
-  'All roles',
-  'Backend',
-  'Frontend',
-  'UI/UX',
-  'Data Analysis',
-  'Product',
-  'Cybersecurity',
-  'DevOps & Cloud',
-  'Virtual Assistance',
-  'HR',
-  'QA & Testing',
-  'Operations',
-];
-
-const NAV_ITEMS: { id: NavSection; label: string; icon: typeof LayoutGrid }[] = [
-  { id: 'dashboard', label: 'Dashboard', icon: LayoutGrid },
-  { id: 'job-openings', label: 'Job openings', icon: Briefcase },
-  { id: 'assessments', label: 'Assessments', icon: ClipboardCheck },
-  { id: 'workspace', label: 'Workspace', icon: Code2 },
-  { id: 'feedback-report', label: 'Feedback Report', icon: FileText },
-  { id: 'profile', label: 'Profile', icon: User },
-];
-
-function readStoredAuth(): StoredAuthRecord | null {
-  if (typeof window === 'undefined') return null;
-  try {
-    const raw = localStorage.getItem('vettedsprint_auth');
-    return raw ? (JSON.parse(raw) as StoredAuthRecord) : null;
-  } catch {
-    return null;
-  }
-}
-
-function normalizeTrackFilter(rawTrack?: string): NormalizedTrack {
-  const value = (rawTrack || '').toLowerCase();
-  if (value.includes('backend')) return 'Backend';
-  if (value.includes('frontend') || value.includes('react')) return 'Frontend';
-  if (value.includes('ui') || value.includes('ux') || value.includes('design')) {
-    return 'UI/UX';
-  }
-  if (value.includes('data') || value.includes('analyst')) return 'Data Analysis';
-  if (value.includes('product') || value.includes('pm')) return 'Product';
-  if (value.includes('security') || value.includes('cyber')) {
-    return 'Cybersecurity';
-  }
-  if (value.includes('devops') || value.includes('cloud')) {
-    return 'DevOps & Cloud';
-  }
-  if (value.includes('virtual') || value.includes('assistant')) {
-    return 'Virtual Assistance';
-  }
-  if (value.includes('hr') || value.includes('people')) return 'HR';
-  if (value.includes('qa') || value.includes('test')) return 'QA & Testing';
-  if (value.includes('ops') || value.includes('operation')) return 'Operations';
-  return 'General';
-}
-
-function readEmployerPostedListsMap(): Record<string, EmployerPostedListMeta> {
-  if (typeof window === 'undefined') return {};
-  try {
-    const raw =
-      localStorage.getItem(EMPLOYER_POSTED_LISTS_STORAGE_KEY) ??
-      sessionStorage.getItem(EMPLOYER_POSTED_LISTS_STORAGE_KEY);
-    if (!raw) return {};
-    const parsed = JSON.parse(raw) as unknown;
-
-    if (Array.isArray(parsed)) {
-      const map: Record<string, EmployerPostedListMeta> = {};
-      for (const entry of parsed) {
-        if (!entry || typeof entry !== 'object') continue;
-        const item = entry as EmployerPostedListMeta;
-        const key = (item.jobId || item.id || item.sprintId || '').trim();
-        if (key) map[key] = item;
-        if (item.sprintId) map[item.sprintId] = item;
-      }
-      return map;
-    }
-
-    if (parsed && typeof parsed === 'object') {
-      return parsed as Record<string, EmployerPostedListMeta>;
-    }
-    return {};
-  } catch {
-    return {};
-  }
-}
-
-function isEmployerJobOpen(
-  brief: PublishedEmployerJobBrief,
-  postedListsByKey: Record<string, EmployerPostedListMeta>,
-  keysToCheck: string[],
-): boolean {
-  const inlineStatus = (brief.status || '').trim().toLowerCase();
-  if (inlineStatus === 'closed' || brief.accessOpen === false) {
-    return false;
-  }
-
-  for (const key of keysToCheck) {
-    const meta = postedListsByKey[key];
-    if (!meta) continue;
-    if (meta.accessOpen === false) return false;
-    const metaStatus = (meta.status || '').trim().toLowerCase();
-    if (metaStatus === 'closed') return false;
-  }
-
-  return true;
-}
-
-export function mergeEmployerJobOpenings(
-  baseOpenings: JobOpeningItem[],
-): JobOpeningItem[] {
-  if (typeof window === 'undefined') return baseOpenings;
-
-  try {
-    const raw =
-      localStorage.getItem(EMPLOYER_JOBS_STORAGE_KEY) ??
-      sessionStorage.getItem(EMPLOYER_JOBS_STORAGE_KEY);
-    if (!raw) return baseOpenings;
-
-    const parsed = JSON.parse(raw) as unknown;
-    const entries: Array<[string, PublishedEmployerJobBrief]> = Array.isArray(
-      parsed,
-    )
-      ? parsed
-          .filter((item): item is PublishedEmployerJobBrief =>
-            Boolean(item && typeof item === 'object'),
-          )
-          .map((item, idx) => [
-            (
-              item.id ||
-              item.jobId ||
-              item.sprintId ||
-              `employer-job-${idx}`
-            ).trim(),
-            item,
-          ])
-      : parsed && typeof parsed === 'object'
-        ? Object.entries(parsed as Record<string, PublishedEmployerJobBrief>)
-        : [];
-
-    if (entries.length === 0) return baseOpenings;
-
-    const postedListsByKey = readEmployerPostedListsMap();
-    const mergedById = new Map<string, JobOpeningItem>();
-    const sprintIdToJobId = new Map<string, string>();
-
-    for (const job of baseOpenings) {
-      mergedById.set(job.id, job);
-      sprintIdToJobId.set(job.sprintId, job.id);
-    }
-
-    for (const [storageKey, brief] of entries) {
-      if (!brief || typeof brief !== 'object') continue;
-
-      const jobId = (brief.id || brief.jobId || storageKey).trim();
-      const sprintId = (brief.sprintId || jobId).trim();
-      if (!jobId) continue;
-
-      const keysToCheck = [storageKey, jobId, sprintId].filter(Boolean);
-      const isOpen = isEmployerJobOpen(brief, postedListsByKey, keysToCheck);
-
-      const existingBySprint = sprintIdToJobId.get(sprintId);
-      const targetId = mergedById.has(jobId)
-        ? jobId
-        : (existingBySprint ?? jobId);
-
-      if (!isOpen) {
-        if (!baseOpenings.some((job) => job.id === targetId)) {
-          mergedById.delete(targetId);
-        }
-        continue;
-      }
-
-      const previous = mergedById.get(targetId);
-      const meta =
-        keysToCheck.map((k) => postedListsByKey[k]).find(Boolean) ?? undefined;
-
-      const track = normalizeTrackFilter(brief.trackLabel || brief.track);
-      const trackLabel =
-        brief.trackLabel?.trim() || previous?.trackLabel || track;
-      const companyAndLocation =
-        brief.companyAndLocation?.trim() ||
-        [brief.company || brief.companyName, brief.location]
-          .filter(Boolean)
-          .join(' · ') ||
-        previous?.companyAndLocation ||
-        'Remote';
-
-      const normalized: JobOpeningItem = {
-        id: targetId,
-        sprintId,
-        title:
-          brief.title?.trim() ||
-          brief.roleTitle?.trim() ||
-          previous?.title ||
-          'Open Role',
-        companyAndLocation,
-        compensation: brief.compensation ?? previous?.compensation ?? '',
-        applicantsCount:
-          typeof brief.applicantsCount === 'number'
-            ? brief.applicantsCount
-            : typeof meta?.applicantsCount === 'number'
-              ? meta.applicantsCount
-              : (previous?.applicantsCount ?? 0),
-        track,
-        trackLabel,
-        trackBadge: trackLabel,
-        durationLabel:
-          brief.durationLabel?.trim() ||
-          previous?.durationLabel ||
-          'Duration ~30 mins',
-        description:
-          brief.description?.trim() ||
-          previous?.description ||
-          'Complete the practical sprint to apply directly with the hiring team.',
-        sprintName:
-          brief.sprintName?.trim() ||
-          previous?.sprintName ||
-          'Practical Role Sprint',
-        sprintBadge:
-          brief.sprintBadge?.trim() || previous?.sprintBadge || 'Live',
-        sprintBadgeTone:
-          brief.sprintBadgeTone ?? previous?.sprintBadgeTone ?? 'teal',
-        instructions:
-          brief.instructions && brief.instructions.length > 0
-            ? brief.instructions
-            : (previous?.instructions ?? [
-                'Complete the assigned deliverables within the workspace.',
-                'Include a concise Explanation of Approach covering key tradeoffs.',
-              ]),
-        starterResources:
-          brief.starterResources && brief.starterResources.length > 0
-            ? brief.starterResources
-            : (previous?.starterResources ?? [
-                { file: 'README.md', tag: 'Sprint brief' },
-              ]),
-        rubric:
-          brief.rubric && brief.rubric.length > 0
-            ? brief.rubric
-            : (previous?.rubric ?? [
-                {
-                  title: 'Execution & Edge Cases',
-                  weight: '50%',
-                  description:
-                    'Accuracy, completeness, and handling of edge cases.',
-                },
-                {
-                  title: 'Explanation of Approach',
-                  weight: '50%',
-                  description: 'Clarity of reasoning and tradeoffs.',
-                },
-              ]),
-      };
-
-      mergedById.set(targetId, normalized);
-      sprintIdToJobId.set(sprintId, targetId);
-    }
-
-    return Array.from(mergedById.values());
-  } catch {
-    return baseOpenings;
-  }
-}
-
-function formatTimer(totalSeconds: number): string {
-  const safeSeconds = Math.max(0, Math.floor(totalSeconds));
-  const mins = Math.floor(safeSeconds / 60);
-  const secs = safeSeconds % 60;
-  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
-}
-
-function formatDurationMinutes(elapsedSeconds: number): string {
-  const mins = Math.max(1, Math.round((elapsedSeconds || 0) / 60));
-  return `${mins} min`;
-}
-
-function getInitials(name: string): string {
-  const parts = name.trim().split(/\s+/).filter(Boolean);
-  if (parts.length === 0) return 'CD';
-  if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
-  return `${parts[0][0]}${parts[parts.length - 1][0]}`.toUpperCase();
-}
-
-function resolveTrackOptionLabel(option: TrackOption | string): string {
-  if (typeof option === 'string') return option;
-  if ('label' in option && typeof option.label === 'string') return option.label;
-  if ('name' in option && typeof option.name === 'string') return option.name;
-  return String(option);
-}
-
-function resolveTrackOptionKey(option: TrackOption | string): string {
-  if (typeof option === 'string') return option;
-  if (
-    'id' in option &&
-    (typeof option.id === 'string' || typeof option.id === 'number')
-  ) {
-    return String(option.id);
-  }
-  return resolveTrackOptionLabel(option);
-}
-
-function resolveNavFromLocation(
-  pathname: string,
-  reportId: string | undefined,
-  state: CandidateNavState | null,
-): NavSection {
-  if (reportId || pathname.startsWith('/candidate/reports')) {
-    return 'feedback-report';
-  }
-  if (pathname.startsWith('/candidate/openings')) {
-    return 'job-openings';
-  }
-  if (pathname.startsWith('/candidate/assessments')) {
-    return 'assessments';
-  }
-  if (pathname.startsWith('/candidate/profile')) {
-    return 'profile';
-  }
-  if (pathname.startsWith('/candidate/dashboard')) {
-    return 'dashboard';
-  }
-
-  const hinted = state?.section ?? state?.activeTab;
-  if (
-    hinted === 'dashboard' ||
-    hinted === 'job-openings' ||
-    hinted === 'assessments' ||
-    hinted === 'feedback-report' ||
-    hinted === 'profile'
-  ) {
-    return hinted;
-  }
-
-  return 'dashboard';
-}
-
-function getSubmittedSprintIds(): string[] {
-  if (typeof window === 'undefined') return [];
-  try {
-    const submittedListRaw = sessionStorage.getItem(
-      'vettedsprint_submitted_sprints',
+export function buildJobSprintFingerprintPayload(job: JobOpeningItem): string {
+  const normalizedRubric = (job.rubric ?? [])
+    .map((r) => ({
+      title: normalizeFingerprintText(r.title),
+      weight: normalizeFingerprintText(r.weight),
+      description: normalizeFingerprintText(r.description),
+    }))
+    .filter((r) => r.title || r.weight || r.description)
+    .sort((a, b) =>
+      `${a.title}|${a.weight}|${a.description}`.localeCompare(
+        `${b.title}|${b.weight}|${b.description}`,
+      ),
     );
-    const ids = new Set<string>();
 
-    if (submittedListRaw) {
-      const parsed = JSON.parse(submittedListRaw) as unknown;
-      if (Array.isArray(parsed)) {
-        for (const entry of parsed) {
-          if (typeof entry === 'string' && entry.trim()) {
-            ids.add(entry.trim());
-          }
-        }
-      }
-    }
-
-    const singleSubmitted = sessionStorage
-      .getItem('vettedsprint_submitted_sprint_id')
-      ?.trim();
-    if (singleSubmitted) {
-      ids.add(singleSubmitted);
-    }
-
-    if (sessionStorage.getItem('vettedsprint_sprint_submitted') === 'true') {
-      const activeId = sessionStorage
-        .getItem('vettedsprint_active_sprint_id')
-        ?.trim();
-      if (activeId) {
-        ids.add(activeId);
-      }
-    }
-
-    for (const record of readAllSprintSubmissions()) {
-      if (record.sprintId) ids.add(record.sprintId.trim());
-    }
-
-    return Array.from(ids);
-  } catch {
-    return [];
-  }
+  return JSON.stringify({
+    employer: normalizeFingerprintText(job.companyAndLocation),
+    sprintId: normalizeFingerprintText(job.sprintId),
+    title: normalizeFingerprintText(job.title),
+    sprintName: normalizeFingerprintText(job.sprintName),
+    trackLabel: normalizeFingerprintText(job.trackLabel),
+    durationLabel: normalizeFingerprintText(job.durationLabel),
+    description: normalizeFingerprintText(job.description),
+    instructions: normalizeFingerprintList(job.instructions),
+    starterResources: (job.starterResources ?? [])
+      .map(
+        (res) =>
+          `${normalizeFingerprintText(res.file)}:${normalizeFingerprintText(res.tag)}`,
+      )
+      .sort(),
+    rubric: normalizedRubric,
+  });
 }
 
-function markSprintSubmittedInStorage(sprintId: string, finalElapsed: number): void {
+function fnv1aHex(str: string): string {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < str.length; i += 1) {
+    hash ^= str.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return (hash >>> 0).toString(16).padStart(8, '0');
+}
+
+export async function computeJobSprintFingerprint(
+  job: JobOpeningItem,
+): Promise<string> {
+  const payload = buildJobSprintFingerprintPayload(job);
+  if (typeof crypto !== 'undefined' && crypto.subtle) {
+    const encoded = new TextEncoder().encode(payload);
+    const digest = await crypto.subtle.digest('SHA-256', encoded);
+    return Array.from(new Uint8Array(digest))
+      .map((b) => b.toString(16).padStart(2, '0'))
+      .join('');
+  }
+  return `fnv1a-${fnv1aHex(payload)}`;
+}
+
+export function findDuplicateSubmissionForJob(
+  submissions: SprintSubmissionRecord[],
+  job: JobOpeningItem,
+  fingerprint?: string,
+): SprintSubmissionRecord | null {
+  return (
+    submissions.find((record) => {
+      const savedFp = record.sprintFingerprint ?? '';
+      if (fingerprint && savedFp && savedFp === fingerprint) {
+        return true;
+      }
+
+      const sameSprintId =
+        Boolean(job.sprintId) &&
+        normalizeFingerprintText(record.sprintId) ===
+          normalizeFingerprintText(job.sprintId);
+      const sameRole =
+        normalizeFingerprintText(record.roleTitle) ===
+        normalizeFingerprintText(job.title);
+      const sameTrackOrSprint =
+        normalizeFingerprintText(record.trackLabel) ===
+          normalizeFingerprintText(job.sprintName) ||
+        normalizeFingerprintText(record.trackLabel) ===
+          normalizeFingerprintText(job.trackLabel);
+
+      return Boolean(sameSprintId || (sameRole && sameTrackOrSprint));
+    }) ?? null
+  );
+}
+
+function buildOpeningDedupeKey(job: JobOpeningItem): string {
+  const employer = normalizeFingerprintText(job.companyAndLocation);
+  const title = normalizeFingerprintText(job.title);
+  const sprintName = normalizeFingerprintText(job.sprintName);
+  const description = normalizeFingerprintText(job.description);
+  const duration = normalizeFingerprintText(job.durationLabel);
+  const instructions = normalizeFingerprintList(job.instructions).join('|');
+  const rubric = (job.rubric ?? [])
+    .map(
+      (r) =>
+        `${normalizeFingerprintText(r.title)}:${normalizeFingerprintText(r.weight)}:${normalizeFingerprintText(r.description)}`,
+    )
+    .filter(Boolean)
+    .sort()
+    .join('|');
+
+  return [
+    employer,
+    title,
+    sprintName,
+    description,
+    duration,
+    instructions,
+    rubric,
+  ].join('::');
+}
+
+function scoreOpeningCompleteness(job: JobOpeningItem): number {
+  return (
+    (job.description?.trim() ? 2 : 0) +
+    (job.compensation?.trim() ? 2 : 0) +
+    (job.instructions?.length ?? 0) +
+    (job.starterResources?.length ?? 0) +
+    (job.rubric?.length ?? 0) +
+    (job.applicantsCount ?? 0)
+  );
+}
+
+function isClosedOrLockedOpening(job: JobOpeningItem): boolean {
+  const badge = normalizeFingerprintText(job.sprintBadge);
+  return badge.includes('closed') || badge.includes('locked');
+}
+
+function deduplicateOpenJobOpenings(
+  jobs: VersionedJobOpening[],
+): VersionedJobOpening[] {
+  const byKey = new Map<string, VersionedJobOpening>();
+
+  for (const job of jobs) {
+    if (isClosedOrLockedOpening(job)) continue;
+
+    const key = buildOpeningDedupeKey(job);
+    const existing = byKey.get(key);
+    if (!existing) {
+      byKey.set(key, job);
+      continue;
+    }
+
+    const existingScore = scoreOpeningCompleteness(existing);
+    const nextScore = scoreOpeningCompleteness(job);
+    const preferred = nextScore >= existingScore ? job : existing;
+    const fallback = nextScore >= existingScore ? existing : job;
+
+    byKey.set(key, {
+      ...fallback,
+      ...preferred,
+      description: preferred.description || fallback.description,
+      compensation: preferred.compensation || fallback.compensation,
+      instructions:
+        preferred.instructions?.length > 0
+          ? preferred.instructions
+          : fallback.instructions,
+      starterResources:
+        preferred.starterResources?.length > 0
+          ? preferred.starterResources
+          : fallback.starterResources,
+      rubric: preferred.rubric?.length > 0 ? preferred.rubric : fallback.rubric,
+      taskId: preferred.taskId ?? fallback.taskId,
+      taskVersionId: preferred.taskVersionId ?? fallback.taskVersionId,
+      taskVersionNumber:
+        preferred.taskVersionNumber ?? fallback.taskVersionNumber,
+    });
+  }
+
+  return Array.from(byKey.values());
+}
+
+function markSprintSubmittedInStorage(
+  sprintId: string,
+  finalElapsed: number,
+  sprintFingerprint?: string,
+): void {
   try {
     const existing = new Set(getSubmittedSprintIds());
     existing.add(sprintId);
@@ -628,6 +265,12 @@ function markSprintSubmittedInStorage(sprintId: string, finalElapsed: number): v
     );
     sessionStorage.setItem('vettedsprint_sprint_submitted', 'true');
     sessionStorage.setItem('vettedsprint_submitted_sprint_id', sprintId);
+    if (sprintFingerprint) {
+      sessionStorage.setItem(
+        `vettedsprint_submitted_fp_${sprintId}`,
+        sprintFingerprint,
+      );
+    }
     sessionStorage.setItem(
       `vettedsprint_elapsed_${sprintId}`,
       String(Math.max(0, Math.floor(finalElapsed))),
@@ -709,7 +352,7 @@ function readPersistedElapsedSeconds(sprintId: string | null): {
   }
 }
 
-function setStartedSprint(sprintId: string): void {
+function setStartedSprint(sprintId: string, sprintFingerprint?: string): void {
   try {
     const remainingSubmitted = getSubmittedSprintIds().filter(
       (id) => id !== sprintId,
@@ -726,6 +369,9 @@ function setStartedSprint(sprintId: string): void {
     sessionStorage.removeItem('vettedsprint_sprint_submitted');
     sessionStorage.setItem('vettedsprint_started_assessment', 'true');
     sessionStorage.setItem('vettedsprint_active_sprint_id', sprintId);
+    if (sprintFingerprint) {
+      sessionStorage.setItem('vettedsprint_active_sprint_fp', sprintFingerprint);
+    }
     sessionStorage.removeItem('vettedsprint_workspace_readonly');
     sessionStorage.removeItem('vettedsprint_viewed_submission_id');
     sessionStorage.setItem(`vettedsprint_elapsed_${sprintId}`, '0');
@@ -743,14 +389,36 @@ function setStartedSprint(sprintId: string): void {
 function buildFeedbackReportFromSubmission(
   record: SprintSubmissionRecord,
 ): FeedbackReportRecord {
-  const total = Math.max(1, record.totalDeliverables || 1);
-  const completed = Math.min(
-    total,
-    Math.max(0, record.completedDeliverables || 0),
-  );
-  const overallScore = Math.round((completed / total) * 100);
+  const published = record.publishedReport;
+  const overallScore =
+    typeof published?.overallScore === 'number'
+      ? Math.max(0, Math.min(100, Math.round(published.overallScore)))
+      : 0;
   const durationLabel = formatDurationMinutes(record.elapsedSeconds);
   const submittedDate = new Date(record.submittedAt).toLocaleDateString();
+
+  const criteria: CriterionScore[] =
+    published?.criteria && published.criteria.length > 0
+      ? published.criteria.map((c) => ({
+          label: c.label,
+          weight: c.weight,
+          score: c.score,
+          maxScore: c.maxScore || 100,
+          note: c.note,
+          barColor: c.barColor ?? (c.score >= 85 ? 'teal' : 'blue'),
+        }))
+      : [
+          {
+            label: 'Overall Admin Score',
+            weight: '100%',
+            score: overallScore,
+            maxScore: 100,
+            note:
+              published?.reviewerNote?.trim() ||
+              'Graded and published by admin.',
+            barColor: overallScore >= 85 ? 'teal' : 'blue',
+          },
+        ];
 
   return {
     id: record.reportId,
@@ -758,28 +426,18 @@ function buildFeedbackReportFromSubmission(
     breadcrumbTrail: `Openings > ${record.roleTitle} > Submitted > Feedback Report`,
     overallScore,
     badgeText:
-      overallScore >= 70 ? 'Platform-verified sprint' : 'Submitted sprint',
+      published?.badgeText?.trim() ||
+      (overallScore >= 70 ? 'Admin-verified sprint' : 'Reviewed sprint'),
     title: `${record.roleTitle} — Assessment Report`,
     metaSummary: `${record.trackLabel} · ${durationLabel} · Submitted ${submittedDate}`,
-    criteriaCountLabel: '1 scored criterion',
-    criteria: [
-      {
-        label: 'Deliverables Completed',
-        weight: '100%',
-        score: overallScore,
-        maxScore: 100,
-        note: `${completed} of ${total} deliverables completed in workspace`,
-        barColor: overallScore >= 85 ? 'teal' : 'blue',
-      },
-    ],
+    criteriaCountLabel: `${criteria.length} scored ${criteria.length === 1 ? 'criterion' : 'criteria'}`,
+    criteria,
     strengths:
-      completed === total
-        ? 'Completed all requested deliverables and submitted a structured workspace snapshot.'
-        : `Completed ${completed} of ${total} deliverables within the sprint window.`,
+      published?.strengths?.trim() ||
+      'Reviewer strengths provided upon publication.',
     improvements:
-      completed < total
-        ? 'Finish remaining deliverables and expand edge-case notes before final submission.'
-        : 'Continue documenting concurrency, failure recovery, and rollout tradeoffs.',
+      published?.improvements?.trim() ||
+      'Continue documenting concurrency, failure recovery, and rollout tradeoffs.',
     submissionMethod: 'VettedSprint Workspace',
     submissionDetail: `${record.files.length} file snapshot(s) persisted under submission ${record.submissionId}.`,
     sessionChecks: [
@@ -802,54 +460,146 @@ export function CandidateDashboard() {
 
   const [employerJobsRevision, setEmployerJobsRevision] = useState(0);
   const [authRevision, setAuthRevision] = useState(0);
+  const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [submissions, setSubmissions] = useState<SprintSubmissionRecord[]>(() =>
     readAllSprintSubmissions(),
   );
+  const [remoteTasks, setRemoteTasks] = useState<TaskRecord[]>([]);
+  const [isSyncingSubmissions, setIsSyncingSubmissions] = useState(false);
+  const [submissionsSyncError, setSubmissionsSyncError] = useState<string | null>(
+    null,
+  );
+
+  const syncSubmissionsFromBackend = useCallback(async () => {
+    const localList = readAllSprintSubmissions();
+    setIsSyncingSubmissions(true);
+    setSubmissionsSyncError(null);
+
+    try {
+      const remoteList = await submissionsApi.listOwn();
+      setSubmissions(mergeCandidateSubmissions(localList, remoteList));
+    } catch (err) {
+      setSubmissions(localList);
+      setSubmissionsSyncError(
+        err instanceof Error ? err.message : 'Showing cached submissions.',
+      );
+    } finally {
+      setIsSyncingSubmissions(false);
+    }
+  }, []);
 
   useEffect(() => {
+    let cancelled = false;
+    tasksApi
+      .list({ status: 'published' })
+      .then((items) => {
+        if (!cancelled) setRemoteTasks(items);
+      })
+      .catch(() => {
+        // retain static and employer-merged openings on offline/auth error
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [employerJobsRevision]);
+
+  useEffect(() => {
+    let cancelled = false;
+
     const refreshJobs = () => setEmployerJobsRevision((prev) => prev + 1);
-    const refreshSubmissions = () => setSubmissions(readAllSprintSubmissions());
     const refreshAuth = () => setAuthRevision((prev) => prev + 1);
+    const refreshSubmissions = () => {
+      setSubmissions(readAllSprintSubmissions());
+      if (!cancelled) {
+        void syncSubmissionsFromBackend();
+      }
+    };
+
+    void syncSubmissionsFromBackend();
 
     window.addEventListener('storage', refreshJobs);
     window.addEventListener('focus', refreshJobs);
-    window.addEventListener('pageshow', refreshJobs);
-    window.addEventListener('visibilitychange', refreshJobs);
+    window.addEventListener('focus', refreshSubmissions);
     window.addEventListener(EMPLOYER_JOBS_UPDATED_EVENT, refreshJobs);
-
     window.addEventListener('storage', refreshSubmissions);
     window.addEventListener(SUBMISSIONS_UPDATED_EVENT, refreshSubmissions);
-
     window.addEventListener('storage', refreshAuth);
+
     return () => {
+      cancelled = true;
       window.removeEventListener('storage', refreshJobs);
       window.removeEventListener('focus', refreshJobs);
-      window.removeEventListener('pageshow', refreshJobs);
-      window.removeEventListener('visibilitychange', refreshJobs);
+      window.removeEventListener('focus', refreshSubmissions);
       window.removeEventListener(EMPLOYER_JOBS_UPDATED_EVENT, refreshJobs);
-
       window.removeEventListener('storage', refreshSubmissions);
       window.removeEventListener(SUBMISSIONS_UPDATED_EVENT, refreshSubmissions);
-
       window.removeEventListener('storage', refreshAuth);
     };
-  }, []);
+  }, [syncSubmissionsFromBackend]);
 
-  const allJobOpenings = useMemo(
-    () => mergeEmployerJobOpenings(JOB_OPENINGS),
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [employerJobsRevision],
+  const uniqueSubmissions = useMemo<SprintSubmissionRecord[]>(() => {
+    const byId = new Map<string, SprintSubmissionRecord>();
+    for (const sub of submissions) {
+      if (!sub || typeof sub !== 'object') continue;
+      const key = (sub.submissionId || sub.reportId || '').trim();
+      if (!key) continue;
+      if (!byId.has(key)) byId.set(key, sub);
+    }
+    return Array.from(byId.values()).sort((a, b) =>
+      (b.submittedAt || '').localeCompare(a.submittedAt || ''),
+    );
+  }, [submissions]);
+
+  const publishedSubmissions = useMemo(
+    () => uniqueSubmissions.filter(isSubmissionReportPublished),
+    [uniqueSubmissions],
   );
+
+  const pendingReviewCount = Math.max(
+    0,
+    uniqueSubmissions.length - publishedSubmissions.length,
+  );
+
+  const allJobOpenings = useMemo<VersionedJobOpening[]>(
+    () =>
+      deduplicateOpenJobOpenings(
+        mergeEmployerTasks(mergeEmployerJobOpenings(JOB_OPENINGS), remoteTasks),
+      ),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [employerJobsRevision, remoteTasks],
+  );
+
+  const [fingerprintsByJobId, setFingerprintsByJobId] = useState<
+    Record<string, string>
+  >({});
+
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      const pairs = await Promise.all(
+        allJobOpenings.map(
+          async (job) =>
+            [job.id, await computeJobSprintFingerprint(job)] as const,
+        ),
+      );
+      if (!cancelled) {
+        setFingerprintsByJobId(Object.fromEntries(pairs));
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [allJobOpenings]);
 
   const feedbackReportsMap = useMemo<Record<string, FeedbackReportRecord>>(() => {
     const map: Record<string, FeedbackReportRecord> = {};
-    for (const sub of submissions) {
+    for (const sub of publishedSubmissions) {
       const report = buildFeedbackReportFromSubmission(sub);
       map[report.id] = report;
       map[sub.submissionId] = report;
     }
     return map;
-  }, [submissions]);
+  }, [publishedSubmissions]);
 
   const reportList = useMemo<FeedbackReportRecord[]>(() => {
     const unique = new Map<string, FeedbackReportRecord>();
@@ -860,12 +610,10 @@ export function CandidateDashboard() {
   }, [feedbackReportsMap]);
 
   const assessmentHistory = useMemo<AssessmentHistoryItem[]>(() => {
-    return submissions.map((sub) => {
-      const total = Math.max(1, sub.totalDeliverables || 1);
-      const pct = Math.round(
-        (Math.min(total, sub.completedDeliverables || 0) / total) * 100,
-      );
-      const isVerified = pct >= 70;
+    return uniqueSubmissions.map((sub) => {
+      const published = isSubmissionReportPublished(sub);
+      const score = sub.publishedReport?.overallScore ?? 0;
+      const isVerified = published && score >= 70;
       return {
         id: sub.submissionId,
         reportId: sub.reportId,
@@ -873,36 +621,37 @@ export function CandidateDashboard() {
         versionAndDate: `Submitted ${new Date(sub.submittedAt).toLocaleDateString()}`,
         track: sub.trackLabel,
         timeSpent: formatDurationMinutes(sub.elapsedSeconds),
-        scoreLabel: `${pct}/100`,
-        scoreVariant: pct >= 85 ? 'verified-teal' : 'verified-blue',
+        scoreLabel: published ? `${score}/100` : 'Pending',
+        scoreVariant: published
+          ? score >= 85
+            ? 'verified-teal'
+            : 'verified-blue'
+          : 'pending',
         status: isVerified ? 'Verified' : 'In Review',
-        actionLabel: 'View report',
+        actionLabel: 'View feedback',
         summary:
           sub.approachExplanation ||
           sub.notes ||
           'Submitted via VettedSprint Workspace.',
       };
     });
-  }, [submissions]);
+  }, [uniqueSubmissions]);
 
   const verifiedMicroSprints = useMemo<VerifiedSprintItem[]>(() => {
-    return submissions
+    return publishedSubmissions
       .map((sub) => {
-        const total = Math.max(1, sub.totalDeliverables || 1);
-        const pct = Math.round(
-          (Math.min(total, sub.completedDeliverables || 0) / total) * 100,
-        );
+        const score = sub.publishedReport?.overallScore ?? 0;
         return {
           id: sub.submissionId,
           reportId: sub.reportId,
           title: sub.roleTitle,
           subtitle: `${sub.trackLabel} · ${formatDurationMinutes(sub.elapsedSeconds)}`,
-          scoreLabel: `${pct}/100`,
-          badgeTone: (pct >= 85 ? 'teal' : 'blue') as 'teal' | 'blue',
+          scoreLabel: `${score}/100`,
+          badgeTone: (score >= 85 ? 'teal' : 'blue') as 'teal' | 'blue',
         };
       })
       .filter((item) => Number.parseInt(item.scoreLabel, 10) >= 70);
-  }, [submissions]);
+  }, [publishedSubmissions]);
 
   const [submittedSprintIds, setSubmittedSprintIds] = useState<string[]>(() =>
     getSubmittedSprintIds(),
@@ -946,12 +695,10 @@ export function CandidateDashboard() {
       });
     }
 
-    for (const sub of submissions) {
-      const total = Math.max(1, sub.totalDeliverables || 1);
-      const pct = Math.round(
-        (Math.min(total, sub.completedDeliverables || 0) / total) * 100,
-      );
-      const isVerified = pct >= 70;
+    for (const sub of uniqueSubmissions) {
+      const published = isSubmissionReportPublished(sub);
+      const score = sub.publishedReport?.overallScore ?? 0;
+      const isVerified = published && score >= 70;
       rows.push({
         id: sub.submissionId,
         sprintId: sub.sprintId,
@@ -959,10 +706,12 @@ export function CandidateDashboard() {
         status: isVerified ? 'Verified' : 'In Review',
         statusPillTone: isVerified ? 'blue' : 'slate',
         categoryAndCompany: sub.trackLabel,
-        scoreBadge: `${pct}/100`,
-        scoreBadgeTone: pct >= 85 ? 'teal' : 'blue',
+        scoreBadge: published ? `${score}/100` : undefined,
+        scoreBadgeTone: score >= 85 ? 'teal' : 'blue',
         title: sub.roleTitle,
-        metaLine: `Submitted ${new Date(sub.submittedAt).toLocaleDateString()} · ${formatDurationMinutes(sub.elapsedSeconds)}`,
+        metaLine: `Submitted ${new Date(sub.submittedAt).toLocaleDateString()} · ${formatDurationMinutes(sub.elapsedSeconds)} · ${
+          published ? 'Published by admin' : 'Pending admin review'
+        }`,
         actionLabel: 'View feedback',
         actionTone: 'mint',
         submissionSummary:
@@ -975,7 +724,7 @@ export function CandidateDashboard() {
     }
 
     return rows;
-  }, [activeSprintOpening, isActiveSprintSubmitted, submissions]);
+  }, [activeSprintOpening, isActiveSprintSubmitted, uniqueSubmissions]);
 
   const storedAuth = useMemo<StoredAuthRecord | null>(
     () => readStoredAuth(),
@@ -1056,6 +805,19 @@ export function CandidateDashboard() {
     resolveNavFromLocation(location.pathname, reportId, locationState),
   );
 
+  useEffect(() => {
+    setMobileNavOpen(false);
+  }, [activeNav, location.pathname]);
+
+  useEffect(() => {
+    if (!mobileNavOpen) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setMobileNavOpen(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [mobileNavOpen]);
+
   const [selectedReportId, setSelectedReportId] = useState<string>(() => {
     if (reportId && feedbackReportsMap[reportId]) return reportId;
     return reportList[0]?.id ?? '';
@@ -1064,7 +826,8 @@ export function CandidateDashboard() {
     useState<AssessmentFilter>('All');
   const [inspectedSubmission, setInspectedSubmission] =
     useState<AssessmentRowItem | null>(null);
-  const [selectedTrack, setSelectedTrack] = useState<TrackFilter>('All roles');
+  const [openingsScope, setOpeningsScope] = useState<'all' | 'my-track'>('all');
+  const [selectedTrack, setSelectedTrack] = useState<string>('');
   const [searchQuery, setSearchQuery] = useState('');
   const [historySearch, setHistorySearch] = useState('');
   const [explanationDraft, setExplanationDraft] = useState('');
@@ -1082,12 +845,36 @@ export function CandidateDashboard() {
   );
   const [selectedItem, setSelectedItem] =
     useState<AssessmentHistoryItem | null>(null);
-  const [inspectingJob, setInspectingJob] = useState<JobOpeningItem | null>(
-    null,
-  );
+  const [inspectingJob, setInspectingJob] =
+    useState<VersionedJobOpening | null>(null);
+  const [detailJob, setDetailJob] = useState<VersionedJobOpening | null>(null);
+  const [isLoadingJobDetails, setIsLoadingJobDetails] = useState(false);
   const [bannerMessage, setBannerMessage] = useState<string | null>(
     () => locationState?.workspaceBlockedNotice || null,
   );
+
+  const handleInspectJob = useCallback(async (job: VersionedJobOpening) => {
+    setInspectingJob(job);
+    setDetailJob(job);
+
+    const taskId = getRemoteTaskId(job);
+    if (!taskId) return;
+
+    setIsLoadingJobDetails(true);
+    try {
+      const remoteTask = await tasksApi.getById(taskId);
+      const hydrated = mapTaskRecordToJobOpening(remoteTask, job);
+      if (hydrated) {
+        setDetailJob((current) =>
+          current && current.id === job.id ? hydrated : current,
+        );
+      }
+    } catch {
+      // Keep the list-level job details if the detail fetch fails
+    } finally {
+      setIsLoadingJobDetails(false);
+    }
+  }, []);
 
   const persistProfileState = useCallback(
     (
@@ -1142,8 +929,24 @@ export function CandidateDashboard() {
     exitDebounceMs: 800,
   });
 
+  function openReport(nextReportId: string) {
+    setMobileNavOpen(false);
+    setBannerMessage(null);
+    setSelectedReportId(nextReportId);
+    setActiveNav('feedback-report');
+    if (nextReportId) {
+      navigate(`/candidate/reports/${encodeURIComponent(nextReportId)}`, {
+        state: { section: 'feedback-report', activeTab: 'feedback-report' },
+      });
+    } else {
+      navigate('/candidate/reports', {
+        state: { section: 'feedback-report', activeTab: 'feedback-report' },
+      });
+    }
+  }
+
   const beginSprintSession = useCallback(
-    (jobOrSprintId: JobOpeningItem | string) => {
+    async (jobOrSprintId: VersionedJobOpening | string) => {
       const targetJob =
         typeof jobOrSprintId === 'string'
           ? allJobOpenings.find(
@@ -1166,11 +969,49 @@ export function CandidateDashboard() {
             sprintId: fallbackSprintId,
           });
 
-      setStartedSprint(sprintId);
+      const sprintFingerprint = targetJob
+        ? fingerprintsByJobId[targetJob.id] ||
+          (await computeJobSprintFingerprint(targetJob))
+        : undefined;
+
+      if (targetJob) {
+        const duplicate = findDuplicateSubmissionForJob(
+          uniqueSubmissions,
+          targetJob,
+          sprintFingerprint,
+        );
+        if (duplicate || submittedSprintIds.includes(sprintId)) {
+          setBannerMessage(
+            `You have already applied to "${targetJob.title}" with these same employer instructions. Retaking identical sprints is disabled.`,
+          );
+          if (duplicate?.reportId && feedbackReportsMap[duplicate.reportId]) {
+            setSelectedReportId(duplicate.reportId);
+          }
+          return;
+        }
+      }
+
+      const taskId = targetJob?.taskId ?? null;
+      const taskVersionId = targetJob?.taskVersionId ?? null;
+
+      setStartedSprint(sprintId, sprintFingerprint);
       setExplanationDraft('');
       resetTelemetry();
       try {
         sessionStorage.removeItem(`vettedsprint_telemetry_${sprintId}`);
+        if (taskId) {
+          sessionStorage.setItem('vettedsprint_active_task_id', taskId);
+        } else {
+          sessionStorage.removeItem('vettedsprint_active_task_id');
+        }
+        if (taskVersionId) {
+          sessionStorage.setItem(
+            'vettedsprint_active_task_version_id',
+            taskVersionId,
+          );
+        } else {
+          sessionStorage.removeItem('vettedsprint_active_task_version_id');
+        }
       } catch {
         // ignore storage errors
       }
@@ -1179,10 +1020,23 @@ export function CandidateDashboard() {
       setElapsedSeconds(0);
       setTimerRunning(true);
       navigate(`/candidate/workspace/${encodeURIComponent(sprintId)}`, {
-        state: { readOnly: false },
+        state: {
+          readOnly: false,
+          sprintFingerprint,
+          taskId,
+          taskVersionId,
+        },
       });
     },
-    [allJobOpenings, navigate, resetTelemetry],
+    [
+      allJobOpenings,
+      feedbackReportsMap,
+      fingerprintsByJobId,
+      navigate,
+      resetTelemetry,
+      submittedSprintIds,
+      uniqueSubmissions,
+    ],
   );
 
   useEffect(() => {
@@ -1192,6 +1046,7 @@ export function CandidateDashboard() {
       locationState,
     );
     setActiveNav(resolved);
+    setEmployerJobsRevision((prev) => prev + 1);
     if (reportId && feedbackReportsMap[reportId]) {
       setSelectedReportId(reportId);
     } else if (!selectedReportId && reportList[0]) {
@@ -1200,7 +1055,6 @@ export function CandidateDashboard() {
     if (locationState?.workspaceBlockedNotice) {
       setBannerMessage(locationState.workspaceBlockedNotice);
     }
-    setEmployerJobsRevision((prev) => prev + 1);
     syncSprintSession();
   }, [
     location.key,
@@ -1268,30 +1122,41 @@ export function CandidateDashboard() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [inspectedSubmission, selectedItem]);
 
+  const normalizedSelectedTracks = useMemo(
+    () => new Set(selectedTracks.map((t) => normalizeTrackFilter(t))),
+    [selectedTracks],
+  );
+
   const candidateTrackJobs = useMemo(() => {
-    if (selectedTracks.length === 0) return allJobOpenings;
+    if (openingsScope === 'all' || normalizedSelectedTracks.size === 0) {
+      return allJobOpenings;
+    }
 
-    const normalizedSelected = new Set(
-      selectedTracks.map((t) => normalizeTrackFilter(t)),
-    );
-
-    const matched = allJobOpenings.filter(
+    return allJobOpenings.filter(
       (job) =>
         selectedTracks.includes(job.trackLabel) ||
         selectedTracks.includes(job.track) ||
-        normalizedSelected.has(job.track) ||
-        job.track === 'General',
+        normalizedSelectedTracks.has(normalizeTrackFilter(job.trackLabel)) ||
+        normalizedSelectedTracks.has(normalizeTrackFilter(job.track)),
     );
+  }, [allJobOpenings, openingsScope, selectedTracks, normalizedSelectedTracks]);
 
-    return matched.length > 0 ? matched : allJobOpenings;
-  }, [allJobOpenings, selectedTracks]);
-
-  const availableTrackFilters = useMemo<TrackFilter[]>(() => {
+  const availableTrackFilters = useMemo<string[]>(() => {
     return TRACK_FILTERS.filter((filter) => {
-      if (filter === 'All roles') return true;
+      if (filter === 'All roles') return false;
       return candidateTrackJobs.some((job) => job.track === filter);
     });
   }, [candidateTrackJobs]);
+
+  useEffect(() => {
+    if (availableTrackFilters.length === 0) {
+      if (selectedTrack !== '') setSelectedTrack('');
+      return;
+    }
+    if (!availableTrackFilters.includes(selectedTrack)) {
+      setSelectedTrack(availableTrackFilters[0]);
+    }
+  }, [availableTrackFilters, selectedTrack]);
 
   function toggleProfileTrack(trackOption: TrackOption | string) {
     const trackLabel = resolveTrackOptionLabel(trackOption);
@@ -1306,8 +1171,9 @@ export function CandidateDashboard() {
         : [...prev, trackLabel];
       const nextPrimary = next[0] || '';
       setProfileTrack(nextPrimary);
-      setSelectedTrack('All roles');
+      setSelectedTrack('');
       setInspectingJob(null);
+      setDetailJob(null);
       persistProfileState(
         profileName,
         profileEmail,
@@ -1354,9 +1220,8 @@ export function CandidateDashboard() {
 
   const filteredJobs = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    return candidateTrackJobs.filter((job) => {
-      const matchesTrack =
-        selectedTrack === 'All roles' || job.track === selectedTrack;
+    return deduplicateOpenJobOpenings(candidateTrackJobs).filter((job) => {
+      const matchesTrack = !selectedTrack || job.track === selectedTrack;
       if (!matchesTrack) return false;
       if (!q) return true;
       return (
@@ -1405,20 +1270,6 @@ export function CandidateDashboard() {
     });
   }
 
-  function openReport(nextReportId: string) {
-    setSelectedReportId(nextReportId);
-    setActiveNav('feedback-report');
-    if (nextReportId && feedbackReportsMap[nextReportId]) {
-      navigate(`/candidate/reports/${encodeURIComponent(nextReportId)}`, {
-        state: { section: 'feedback-report', activeTab: 'feedback-report' },
-      });
-    } else {
-      navigate('/candidate/reports', {
-        state: { section: 'feedback-report', activeTab: 'feedback-report' },
-      });
-    }
-  }
-
   function handleCompleteSprintSubmission() {
     if (!activeSprintId) return;
     const telemetrySnapshot = getTelemetrySnapshot();
@@ -1428,9 +1279,17 @@ export function CandidateDashboard() {
     const completedDeliverables = explanationDraft.trim()
       ? totalDeliverables
       : Math.max(1, totalDeliverables - 1);
+    const activeFingerprint =
+      (activeSprintOpening && fingerprintsByJobId[activeSprintOpening.id]) ||
+      sessionStorage.getItem('vettedsprint_active_sprint_fp') ||
+      undefined;
 
     setTimerRunning(false);
-    markSprintSubmittedInStorage(activeSprintId, elapsedSeconds);
+    markSprintSubmittedInStorage(
+      activeSprintId,
+      elapsedSeconds,
+      activeFingerprint,
+    );
     saveSprintSubmission({
       submissionId,
       sprintId: activeSprintId,
@@ -1443,6 +1302,9 @@ export function CandidateDashboard() {
       totalDeliverables,
       files: [],
       approachExplanation: explanationDraft.trim() || undefined,
+      reportStatus: 'pending_review',
+      reportPublished: false,
+      sprintFingerprint: activeFingerprint,
     });
 
     try {
@@ -1468,7 +1330,7 @@ export function CandidateDashboard() {
     setActiveSprintId(null);
     setSelectedReportId(submissionReportId);
     setBannerMessage(
-      `Sprint submitted at ${formatTimer(elapsedSeconds)}. Timer stopped.`,
+      `Sprint submitted at ${formatTimer(elapsedSeconds)}. Pending admin review.`,
     );
   }
 
@@ -1503,7 +1365,9 @@ export function CandidateDashboard() {
   }
 
   function handleNavClick(id: NavSection) {
+    setMobileNavOpen(false);
     setInspectingJob(null);
+    setDetailJob(null);
     setInspectedSubmission(null);
     setBannerMessage(null);
 
@@ -1531,7 +1395,7 @@ export function CandidateDashboard() {
     if (id === 'feedback-report') {
       setActiveNav('feedback-report');
       const targetId = selectedReportId || reportList[0]?.id || '';
-      if (targetId && feedbackReportsMap[targetId]) {
+      if (targetId) {
         navigate(`/candidate/reports/${encodeURIComponent(targetId)}`, {
           state: { section: 'feedback-report', activeTab: 'feedback-report' },
         });
@@ -1563,18 +1427,18 @@ export function CandidateDashboard() {
       openWorkspaceForItem(item.sprintId, { readOnly: false });
       return;
     }
-    if (item.actionLabel === 'View feedback') {
-      openReport(item.reportId);
-      return;
-    }
-    setInspectedSubmission(item);
+    openReport(item.reportId);
   }
 
   function handleLogout() {
+    setMobileNavOpen(false);
     try {
       localStorage.removeItem('vettedsprint_auth');
       sessionStorage.removeItem('vettedsprint_started_assessment');
       sessionStorage.removeItem('vettedsprint_active_sprint_id');
+      sessionStorage.removeItem('vettedsprint_active_sprint_fp');
+      sessionStorage.removeItem('vettedsprint_active_task_id');
+      sessionStorage.removeItem('vettedsprint_active_task_version_id');
       sessionStorage.removeItem('vettedsprint_workspace_readonly');
       sessionStorage.removeItem('vettedsprint_viewed_submission_id');
       sessionStorage.removeItem('vettedsprint_sprint_submitted');
@@ -1586,6 +1450,7 @@ export function CandidateDashboard() {
       if (activeSprintId) {
         sessionStorage.removeItem(`vettedsprint_telemetry_${activeSprintId}`);
         sessionStorage.removeItem(`vettedsprint_explanation_${activeSprintId}`);
+        sessionStorage.removeItem(`vettedsprint_submitted_fp_${activeSprintId}`);
       }
     } catch {
       // ignore storage errors
@@ -1633,24 +1498,31 @@ export function CandidateDashboard() {
     ? inspectedSubmission.status !== 'In Progress'
     : false;
 
-  const completedAssessmentsTotal = Math.max(
-    assessmentHistory.filter((item) => item.status === 'Verified').length +
-      submittedSprintIds.length,
-    submissions.length,
-  );
+  const completedAssessmentsTotal = uniqueSubmissions.length;
 
-  const latestVerifiedScore = reportList[0]?.overallScore ?? null;
+  const latestVerifiedScore = useMemo(() => {
+    const latestPublished = publishedSubmissions[0];
+    if (!latestPublished?.publishedReport) return null;
+    return Math.max(
+      0,
+      Math.min(100, Math.round(latestPublished.publishedReport.overallScore)),
+    );
+  }, [publishedSubmissions]);
+
+  const activeJob = detailJob ?? inspectingJob;
 
   return (
-    <div className="flex min-h-screen bg-[#F4F8F7] text-[#0F172A]">
-      {/* Left Sidebar */}
-      <aside className="flex w-56 shrink-0 flex-col justify-between border-r border-slate-200/80 bg-white">
-        <div>
-          <div className="flex h-16 items-center border-b border-slate-100 px-5">
+    <div className="min-h-screen overflow-x-clip bg-[#F4F8F7] text-[#0F172A]">
+      <aside className="hidden flex-col justify-between border-r border-slate-200/80 bg-white lg:fixed lg:inset-y-0 lg:left-0 lg:z-40 lg:flex lg:w-56">
+        <div className="flex min-h-0 flex-1 flex-col">
+          <div className="flex h-16 shrink-0 items-center border-b border-slate-100 px-5">
             <BrandLogo to="/" />
           </div>
 
-          <nav aria-label="Candidate navigation" className="space-y-1 px-3 pt-3">
+          <nav
+            aria-label="Candidate navigation"
+            className="flex-1 space-y-1 overflow-y-auto px-3 pt-3 pb-4"
+          >
             {NAV_ITEMS.map((item) => {
               const Icon = item.icon;
               const isActive = activeNav === item.id;
@@ -1671,7 +1543,7 @@ export function CandidateDashboard() {
                         : 'text-slate-700 hover:bg-slate-50 hover:text-[#0F172A]'
                   }`}
                 >
-                  <span className="flex items-center gap-3">
+                  <span className="flex min-w-0 items-center gap-3">
                     <Icon
                       className={`h-4 w-4 shrink-0 ${
                         isActive
@@ -1681,10 +1553,10 @@ export function CandidateDashboard() {
                             : 'text-slate-500'
                       }`}
                     />
-                    <span>{item.label}</span>
+                    <span className="truncate">{item.label}</span>
                   </span>
                   {isWorkspaceLocked && (
-                    <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[9px] font-semibold text-slate-500">
+                    <span className="shrink-0 rounded bg-slate-100 px-1.5 py-0.5 text-[9px] font-semibold text-slate-500">
                       Locked
                     </span>
                   )}
@@ -1694,7 +1566,7 @@ export function CandidateDashboard() {
           </nav>
         </div>
 
-        <div className="space-y-2.5 border-t border-slate-100 p-3">
+        <div className="shrink-0 space-y-2.5 border-t border-slate-100 p-3">
           <div className="flex items-center gap-2 px-2 py-1">
             <span className="h-2 w-2 shrink-0 rounded-full bg-[#0B7B71]" />
             <div className="min-w-0">
@@ -1718,14 +1590,128 @@ export function CandidateDashboard() {
         </div>
       </aside>
 
-      {/* Main Content Area */}
-      <div className="flex min-w-0 flex-1 flex-col">
+      {mobileNavOpen && (
+        <div
+          className="fixed inset-0 z-50 flex lg:hidden"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Candidate navigation menu"
+        >
+          <div
+            className="fixed inset-0 bg-slate-900/40 backdrop-blur-[1px]"
+            onClick={() => setMobileNavOpen(false)}
+          />
+          <aside className="relative z-10 flex h-full w-64 max-w-[80vw] flex-col justify-between bg-white shadow-xl">
+            <div className="flex min-h-0 flex-1 flex-col">
+              <div className="flex h-16 shrink-0 items-center justify-between border-b border-slate-100 px-4">
+                <BrandLogo to="/" />
+                <button
+                  type="button"
+                  onClick={() => setMobileNavOpen(false)}
+                  aria-label="Close navigation menu"
+                  className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-slate-600 hover:bg-slate-100 hover:text-[#0F172A]"
+                >
+                  <X className="h-5 w-5" />
+                </button>
+              </div>
+
+              <nav
+                aria-label="Mobile candidate navigation"
+                className="flex-1 space-y-1 overflow-y-auto px-3 pt-3 pb-4"
+              >
+                {NAV_ITEMS.map((item) => {
+                  const Icon = item.icon;
+                  const isActive = activeNav === item.id;
+                  const isWorkspaceLocked =
+                    item.id === 'workspace' && !hasStartedAssessment;
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      aria-current={isActive ? 'page' : undefined}
+                      aria-disabled={isWorkspaceLocked || undefined}
+                      onClick={() => handleNavClick(item.id)}
+                      className={`flex w-full items-center justify-between gap-2 rounded-lg px-3 py-2.5 text-left text-xs font-medium transition-colors ${
+                        isActive
+                          ? 'bg-[#DCECE9] font-semibold text-[#0B7B71]'
+                          : isWorkspaceLocked
+                            ? 'text-slate-400 hover:bg-slate-50 hover:text-slate-600'
+                            : 'text-slate-700 hover:bg-slate-50 hover:text-[#0F172A]'
+                      }`}
+                    >
+                      <span className="flex min-w-0 items-center gap-3">
+                        <Icon
+                          className={`h-4 w-4 shrink-0 ${
+                            isActive
+                              ? 'text-[#0B7B71]'
+                              : isWorkspaceLocked
+                                ? 'text-slate-400'
+                                : 'text-slate-500'
+                          }`}
+                        />
+                        <span className="truncate">{item.label}</span>
+                      </span>
+                      {isWorkspaceLocked && (
+                        <span className="shrink-0 rounded bg-slate-100 px-1.5 py-0.5 text-[9px] font-semibold text-slate-500">
+                          Locked
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
+              </nav>
+            </div>
+
+            <div className="shrink-0 space-y-2.5 border-t border-slate-100 p-3">
+              <div className="flex items-center gap-2 px-2 py-1">
+                <span className="h-2 w-2 shrink-0 rounded-full bg-[#0B7B71]" />
+                <div className="min-w-0">
+                  <p className="truncate text-xs font-bold text-[#0F172A]">
+                    {profileName}
+                  </p>
+                  <p className="truncate text-[10px] font-medium text-slate-600">
+                    {sidebarLocationLabel}
+                  </p>
+                </div>
+              </div>
+
+              <button
+                type="button"
+                onClick={handleLogout}
+                className="flex w-full items-center justify-center gap-1.5 rounded-lg bg-[#DCECE9] py-2 text-xs font-semibold text-[#0F172A] transition-colors hover:bg-[#CBE3DF]"
+              >
+                <LogOut className="h-3.5 w-3.5 text-slate-700" />
+                <span>Sign out</span>
+              </button>
+            </div>
+          </aside>
+        </div>
+      )}
+
+      <div className="flex min-w-0 flex-1 flex-col lg:pl-56">
+        <div className="sticky top-0 z-30 flex h-14 items-center justify-between border-b border-slate-200/80 bg-white px-4 lg:hidden">
+          <div className="flex min-w-0 items-center gap-2.5">
+            <button
+              type="button"
+              onClick={() => setMobileNavOpen(true)}
+              aria-label="Open navigation menu"
+              className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-lg text-slate-700 hover:bg-slate-100"
+            >
+              <Menu className="h-5 w-5" />
+            </button>
+            <BrandLogo to="/" />
+          </div>
+          <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[#0B7B71] text-[11px] font-bold text-white">
+            {avatarInitials}
+          </div>
+        </div>
+
         {activeNav !== 'assessments' &&
           activeNav !== 'feedback-report' &&
           activeNav !== 'job-openings' && (
-            <header className="flex min-h-16 items-center bg-[#F4F8F7] px-6 pt-4 pb-3">
-              <div className="mx-auto flex w-full max-w-5xl flex-wrap items-center justify-between gap-4">
-                <div>
+            <header className="flex min-h-16 items-center bg-[#F4F8F7] px-4 pt-4 pb-3 sm:px-6">
+              <div className="mx-auto flex w-full max-w-5xl min-w-0 flex-col gap-3 sm:flex-row sm:items-center sm:justify-between sm:gap-4">
+                <div className="w-full min-w-0 sm:w-auto">
                   <h1 className="text-xl font-bold tracking-tight text-[#0F172A]">
                     {pageTitle}
                   </h1>
@@ -1734,7 +1720,7 @@ export function CandidateDashboard() {
                   </p>
                 </div>
 
-                <div className="flex items-center gap-3">
+                <div className="flex shrink-0 flex-wrap items-center justify-end gap-3 self-end sm:self-auto">
                   <button
                     type="button"
                     onClick={() => handleNavClick('job-openings')}
@@ -1748,26 +1734,24 @@ export function CandidateDashboard() {
             </header>
           )}
 
-        {/* Body */}
-        <main className="mx-auto w-full max-w-5xl flex-1 space-y-4 px-6 pt-4 pb-8">
+        <main className="mx-auto w-full max-w-5xl min-w-0 flex-1 space-y-4 px-4 pt-4 pb-8 sm:px-6">
           {bannerMessage && (
-            <div className="flex items-center justify-between rounded-xl border border-[#0B7B71]/25 bg-[#E6F4F2] px-4 py-2.5 text-xs font-medium text-[#09645C]">
-              <span>{bannerMessage}</span>
+            <div className="flex items-center justify-between gap-3 rounded-xl border border-[#0B7B71]/25 bg-[#E6F4F2] px-4 py-2.5 text-xs font-medium text-[#09645C]">
+              <span className="min-w-0">{bannerMessage}</span>
               <button
                 type="button"
                 onClick={() => setBannerMessage(null)}
-                className="text-[11px] font-semibold underline"
+                className="shrink-0 text-[11px] font-semibold underline"
               >
                 Dismiss
               </button>
             </div>
           )}
 
-          {/* VIEW 1: DASHBOARD */}
           {activeNav === 'dashboard' && (
             <>
               <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
-                <div className="rounded-xl border border-slate-200/70 bg-white p-5">
+                <div className="min-w-0 rounded-xl border border-slate-200/70 bg-white p-5">
                   <p className="text-xs font-semibold text-slate-700">
                     Completed assessments
                   </p>
@@ -1777,29 +1761,29 @@ export function CandidateDashboard() {
                   <p className="mt-1.5 text-[11px] text-slate-600">
                     {completedAssessmentsTotal === 0
                       ? 'No sprints submitted yet'
-                      : `${completedAssessmentsTotal} sprint${
-                          completedAssessmentsTotal === 1 ? '' : 's'
-                        } submitted`}
+                      : `${publishedSubmissions.length} published · ${pendingReviewCount} pending review`}
                   </p>
                 </div>
 
-                <div className="rounded-xl border border-slate-200/70 bg-white p-5">
+                <div className="min-w-0 rounded-xl border border-slate-200/70 bg-white p-5">
                   <p className="text-xs font-semibold text-slate-700">
                     Latest verified score
                   </p>
                   <p className="mt-2 text-2xl font-bold text-[#0B7B71]">
                     {latestVerifiedScore !== null
                       ? `${latestVerifiedScore}/100`
-                      : '--/100'}
+                      : 'Pending'}
                   </p>
                   <p className="mt-1.5 text-[11px] text-slate-600">
                     {latestVerifiedScore !== null
-                      ? 'Based on latest workspace submission'
-                      : 'Awaiting first verified sprint'}
+                      ? 'Published by admin review'
+                      : pendingReviewCount > 0
+                        ? 'Awaiting admin grading & publish'
+                        : 'Awaiting first verified sprint'}
                   </p>
                 </div>
 
-                <div className="rounded-xl border border-slate-200/70 bg-white p-5">
+                <div className="min-w-0 rounded-xl border border-slate-200/70 bg-white p-5">
                   <p className="text-xs font-semibold text-slate-700">
                     Active task timer
                   </p>
@@ -1820,8 +1804,8 @@ export function CandidateDashboard() {
 
               {activeSprintOpening && !isActiveSprintSubmitted ? (
                 <section className="rounded-xl border border-[#0B7B71]/30 bg-[#F3FAF9] p-5">
-                  <div className="flex flex-wrap items-center justify-between gap-4">
-                    <div>
+                  <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between sm:gap-4">
+                    <div className="min-w-0">
                       <span className="inline-flex items-center gap-1.5 rounded-full bg-[#E6F4F2] px-2.5 py-0.5 text-[11px] font-semibold text-[#0B7B71]">
                         <span className="h-1.5 w-1.5 rounded-full bg-[#0B7B71]" />
                         In progress · {activeSprintOpening.track}
@@ -1841,7 +1825,7 @@ export function CandidateDashboard() {
                       </p>
                     </div>
 
-                    <div className="flex flex-wrap items-center gap-2.5">
+                    <div className="flex shrink-0 flex-wrap items-center justify-end gap-2.5 self-end sm:self-auto">
                       <button
                         type="button"
                         onClick={handleCompleteSprintSubmission}
@@ -1865,8 +1849,8 @@ export function CandidateDashboard() {
                 </section>
               ) : (
                 <section className="rounded-xl border border-slate-200/70 bg-white p-5">
-                  <div className="flex flex-wrap items-center justify-between gap-4">
-                    <div>
+                  <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between sm:gap-4">
+                    <div className="min-w-0">
                       <span className="inline-block rounded-full bg-slate-100 px-2.5 py-0.5 text-[10px] font-semibold text-slate-600">
                         Not started
                       </span>
@@ -1882,7 +1866,7 @@ export function CandidateDashboard() {
                     <button
                       type="button"
                       onClick={() => handleNavClick('job-openings')}
-                      className="rounded-[6px] bg-[#1F53C4] px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-[#1944A3]"
+                      className="w-fit shrink-0 self-end rounded-[6px] bg-[#1F53C4] px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-[#1944A3] sm:self-auto"
                     >
                       Explore open roles
                     </button>
@@ -1892,13 +1876,26 @@ export function CandidateDashboard() {
 
               <section className="rounded-xl border border-slate-200/70 bg-white p-5">
                 <div className="flex flex-wrap items-center justify-between gap-3">
-                  <div className="flex items-center gap-2.5">
+                  <div className="flex min-w-0 flex-wrap items-center gap-2.5">
                     <h2 className="text-sm font-bold text-[#0F172A]">
                       Assessment history
                     </h2>
                     <span className="rounded-full bg-[#DCECE9] px-2.5 py-0.5 text-[10px] font-semibold text-[#0B7B71]">
                       {trackBadgeText}
                     </span>
+                    {isSyncingSubmissions && (
+                      <span className="rounded-full bg-slate-100 px-2.5 py-0.5 text-[10px] font-medium text-slate-600">
+                        Syncing...
+                      </span>
+                    )}
+                    {!isSyncingSubmissions && submissionsSyncError && (
+                      <span
+                        title={submissionsSyncError}
+                        className="rounded-full bg-amber-50 px-2.5 py-0.5 text-[10px] font-medium text-amber-700"
+                      >
+                        Cached view
+                      </span>
+                    )}
                   </div>
 
                   <div className="relative w-full sm:w-52">
@@ -1931,12 +1928,12 @@ export function CandidateDashboard() {
                     </p>
                   </div>
                 ) : filteredHistory.length === 0 ? (
-                  <div className="mt-4 rounded-xl border border-dashed border-slate-200 bg-[#FAFBFB] px-6 py-10 text-center">
-                    <ClipboardCheck className="mx-auto h-6 w-6 text-slate-400" />
+                  <div className="mt-4 flex flex-col rounded-xl border border-dashed border-slate-200 bg-[#FAFBFB] px-6 py-10 text-left sm:items-center sm:text-center">
+                    <ClipboardCheck className="h-6 w-6 text-slate-400 sm:mx-auto" />
                     <h3 className="mt-2.5 text-xs font-bold text-[#0F172A]">
                       No assessments completed yet
                     </h3>
-                    <p className="mx-auto mt-1 max-w-md text-[11px] text-slate-600">
+                    <p className="mt-1 max-w-md text-[11px] text-slate-600 sm:mx-auto">
                       Your submitted sprints, assessor review statuses, and
                       verified scores will appear here once you complete your
                       first task.
@@ -1944,7 +1941,7 @@ export function CandidateDashboard() {
                     <button
                       type="button"
                       onClick={() => handleNavClick('job-openings')}
-                      className="mt-4 inline-flex items-center gap-1.5 rounded-[6px] bg-[#0B7B71] px-3.5 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-[#09645C]"
+                      className="mt-4 inline-flex w-fit shrink-0 items-center gap-1.5 self-end rounded-[6px] bg-[#0B7B71] px-3.5 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-[#09645C] sm:self-center"
                     >
                       <Play className="h-3 w-3 fill-current" />
                       <span>Start first assessment</span>
@@ -1970,55 +1967,63 @@ export function CandidateDashboard() {
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-slate-100 text-xs">
-                        {filteredHistory.map((item) => (
-                          <tr key={item.id} className="align-middle">
-                            <td className="py-3.5 pr-4">
-                              <p className="font-bold text-[#0F172A]">
-                                {item.title}
-                              </p>
-                              <p className="mt-0.5 text-[11px] text-slate-600">
-                                {item.versionAndDate}
-                              </p>
-                            </td>
-                            <td className="px-3 py-3.5 text-slate-700">
-                              {item.track}
-                            </td>
-                            <td className="px-3 py-3.5 text-slate-700">
-                              {item.timeSpent}
-                            </td>
-                            <td className="px-3 py-3.5">
-                              <span
-                                className={`inline-block rounded-full px-2.5 py-0.5 text-[11px] font-semibold ${
-                                  item.scoreVariant === 'verified-teal'
-                                    ? 'bg-[#0B7B71] text-white'
-                                    : item.scoreVariant === 'verified-blue'
-                                      ? 'bg-[#1F53C4] text-white'
-                                      : 'bg-[#DCECE9] text-[#0B7B71]'
-                                }`}
-                              >
-                                {item.scoreLabel}
-                              </span>
-                            </td>
-                            <td className="px-3 py-3.5 text-slate-700">
-                              {item.status}
-                            </td>
-                            <td className="py-3.5 pl-3 text-right">
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  if (item.actionLabel === 'View report') {
-                                    openReport(item.reportId);
-                                  } else {
-                                    setSelectedItem(item);
-                                  }
-                                }}
-                                className="rounded-[6px] border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-[#0F172A] transition-colors hover:bg-slate-50"
-                              >
-                                {item.actionLabel}
-                              </button>
-                            </td>
-                          </tr>
-                        ))}
+                        {filteredHistory.map((item) => {
+                          const canOpenFeedback = Boolean(
+                            item.reportId && feedbackReportsMap[item.reportId],
+                          );
+                          return (
+                            <tr key={item.id} className="align-middle">
+                              <td className="py-3.5 pr-4">
+                                <p className="font-bold text-[#0F172A]">
+                                  {item.title}
+                                </p>
+                                <p className="mt-0.5 text-[11px] text-slate-600">
+                                  {item.versionAndDate}
+                                </p>
+                              </td>
+                              <td className="px-3 py-3.5 text-slate-700">
+                                {item.track}
+                              </td>
+                              <td className="px-3 py-3.5 text-slate-700">
+                                {item.timeSpent}
+                              </td>
+                              <td className="px-3 py-3.5">
+                                <span
+                                  className={`inline-block rounded-full px-2.5 py-0.5 text-[11px] font-semibold ${
+                                    item.scoreVariant === 'verified-teal'
+                                      ? 'bg-[#0B7B71] text-white'
+                                      : item.scoreVariant === 'verified-blue'
+                                        ? 'bg-[#1F53C4] text-white'
+                                        : 'bg-amber-50 text-amber-700'
+                                  }`}
+                                >
+                                  {item.scoreLabel}
+                                </span>
+                              </td>
+                              <td className="px-3 py-3.5 text-slate-700">
+                                {item.status}
+                              </td>
+                              <td className="py-3.5 pl-3 text-right">
+                                <button
+                                  type="button"
+                                  disabled={!canOpenFeedback && !item.summary}
+                                  onClick={() => {
+                                    if (canOpenFeedback) {
+                                      openReport(item.reportId);
+                                    } else {
+                                      setSelectedItem(item);
+                                    }
+                                  }}
+                                  className="rounded-[6px] border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-[#0F172A] transition-colors hover:bg-slate-50"
+                                >
+                                  {canOpenFeedback
+                                    ? 'View feedback'
+                                    : 'Details'}
+                                </button>
+                              </td>
+                            </tr>
+                          );
+                        })}
                       </tbody>
                     </table>
                   </div>
@@ -2027,13 +2032,12 @@ export function CandidateDashboard() {
             </>
           )}
 
-          {/* VIEW 2: JOB OPENINGS */}
           {activeNav === 'job-openings' && (
             <div className="space-y-4">
-              {!inspectingJob ? (
+              {!activeJob ? (
                 <>
-                  <div className="flex flex-wrap items-start justify-between gap-4">
-                    <div>
+                  <div className="flex flex-col gap-2.5 sm:flex-row sm:items-start sm:justify-between sm:gap-4">
+                    <div className="min-w-0">
                       <h1 className="text-xl font-bold tracking-tight text-[#0F172A]">
                         Open roles · Apply via micro-sprint
                       </h1>
@@ -2045,8 +2049,42 @@ export function CandidateDashboard() {
                     </div>
                   </div>
 
-                  <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
-                    <div className="flex flex-wrap items-center gap-1.5">
+                  <div className="flex flex-col gap-3 rounded-xl border border-slate-200/70 bg-white p-3.5 md:flex-row md:flex-nowrap md:items-center md:justify-between">
+                    <div className="flex min-w-0 flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setOpeningsScope('all');
+                          setSelectedTrack('');
+                          setInspectingJob(null);
+                          setDetailJob(null);
+                        }}
+                        className={`rounded-full px-3 py-1 text-xs font-semibold transition ${
+                          openingsScope === 'all'
+                            ? 'bg-[#0B7B71] text-white'
+                            : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                        }`}
+                      >
+                        All openings ({allJobOpenings.length})
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setOpeningsScope('my-track');
+                          setSelectedTrack('');
+                          setInspectingJob(null);
+                          setDetailJob(null);
+                        }}
+                        className={`rounded-full px-3 py-1 text-xs font-semibold transition ${
+                          openingsScope === 'my-track'
+                            ? 'bg-[#0B7B71] text-white'
+                            : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                        }`}
+                      >
+                        My track
+                      </button>
+
                       {availableTrackFilters.map((track) => {
                         const active = selectedTrack === track;
                         return (
@@ -2056,6 +2094,7 @@ export function CandidateDashboard() {
                             onClick={() => {
                               setSelectedTrack(track);
                               setInspectingJob(null);
+                              setDetailJob(null);
                             }}
                             className={`rounded-full px-3 py-1 text-xs font-medium transition-colors ${
                               active
@@ -2069,7 +2108,7 @@ export function CandidateDashboard() {
                       })}
                     </div>
 
-                    <div className="relative w-full sm:w-52">
+                    <div className="relative w-full shrink-0 md:w-56">
                       <Search className="pointer-events-none absolute top-1/2 left-3 h-3.5 w-3.5 -translate-y-1/2 text-slate-500" />
                       <input
                         type="search"
@@ -2082,86 +2121,137 @@ export function CandidateDashboard() {
                   </div>
 
                   {filteredJobs.length === 0 ? (
-                    <div className="rounded-xl border border-slate-200/80 bg-white p-8 text-center">
+                    <div className="rounded-xl border border-slate-200/80 bg-white p-8 text-left sm:text-center">
                       <p className="text-xs font-bold text-[#0F172A]">
                         No open employer roles match your current filter
-                        {selectedTracks.length > 0
+                        {openingsScope === 'my-track' && selectedTracks.length > 0
                           ? ` in ${selectedTracks.join(', ')}`
                           : ''}
                         .
                       </p>
-                      <button
-                        type="button"
-                        onClick={() => handleNavClick('profile')}
-                        className="mt-3 rounded-[6px] bg-[#0B7B71] px-4 py-2 text-xs font-semibold text-white hover:bg-[#09645C]"
-                      >
-                        Manage tracks in Profile
-                      </button>
+                      <div className="mt-3 flex flex-wrap items-center justify-end gap-2 sm:justify-center">
+                        {openingsScope === 'my-track' &&
+                          allJobOpenings.length > 0 && (
+                            <button
+                              type="button"
+                              onClick={() => setOpeningsScope('all')}
+                              className="rounded-[6px] border border-[#0B7B71] bg-white px-4 py-2 text-xs font-semibold text-[#0B7B71] hover:bg-[#E6F4F2]"
+                            >
+                              Show all openings ({allJobOpenings.length})
+                            </button>
+                          )}
+                        <button
+                          type="button"
+                          onClick={() => handleNavClick('profile')}
+                          className="rounded-[6px] bg-[#0B7B71] px-4 py-2 text-xs font-semibold text-white hover:bg-[#09645C]"
+                        >
+                          Manage tracks in Profile
+                        </button>
+                      </div>
                     </div>
                   ) : (
                     <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
-                      {filteredJobs.map((job) => (
-                        <article
-                          key={job.id}
-                          className="flex flex-col justify-between rounded-xl border border-slate-200/70 bg-white p-5"
-                        >
-                          <div>
-                            <div className="flex items-center justify-between gap-2">
-                              <span className="rounded-full bg-[#DCECE9] px-2.5 py-0.5 text-[10px] font-semibold text-[#0B7B71]">
-                                {job.companyAndLocation}
-                              </span>
-                              {job.compensation && (
-                                <span className="text-[11px] font-semibold text-[#1F53C4]">
-                                  {job.compensation}
-                                </span>
-                              )}
-                            </div>
+                      {filteredJobs.map((job) => {
+                        const duplicateRecord = findDuplicateSubmissionForJob(
+                          uniqueSubmissions,
+                          job,
+                          fingerprintsByJobId[job.id],
+                        );
+                        const isApplied =
+                          Boolean(duplicateRecord) ||
+                          submittedSprintIds.includes(job.sprintId);
 
-                            <h2 className="mt-3 text-base font-bold text-[#0F172A]">
-                              {job.title}
-                            </h2>
-
-                            <p className="mt-1.5 text-xs leading-relaxed text-slate-600">
-                              {job.description}
-                            </p>
-
-                            <div className="mt-4 rounded-lg bg-[#F5F7F9] px-3.5 py-2.5">
-                              <div className="flex items-center justify-between gap-2 text-[10px]">
-                                <span className="font-medium text-slate-600">
-                                  Required sprint to apply
-                                </span>
-                                <span
-                                  className={
-                                    job.sprintBadgeTone === 'teal'
-                                      ? 'font-semibold text-[#0B7B71]'
-                                      : 'font-semibold text-[#1F53C4]'
-                                  }
-                                >
-                                  {job.sprintBadge}
-                                </span>
+                        return (
+                          <article
+                            key={job.id}
+                            className="flex min-w-0 flex-col justify-between rounded-xl border border-slate-200/70 bg-white p-5"
+                          >
+                            <div>
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <span className="rounded-full bg-[#DCECE9] px-2.5 py-0.5 text-[10px] font-semibold text-[#0B7B71]">
+                                    {job.companyAndLocation}
+                                  </span>
+                                  {isApplied && (
+                                    <span className="rounded-full bg-emerald-100 px-2.5 py-0.5 text-[10px] font-semibold text-emerald-800">
+                                      Applied
+                                    </span>
+                                  )}
+                                </div>
+                                {job.compensation && (
+                                  <span className="text-[11px] font-semibold text-[#1F53C4]">
+                                    {job.compensation}
+                                  </span>
+                                )}
                               </div>
-                              <p className="mt-1 text-xs font-bold text-[#0F172A]">
-                                {job.sprintName}
-                              </p>
-                            </div>
-                          </div>
 
-                          <div className="mt-4 flex items-center justify-between pt-1">
-                            <span className="text-[10px] font-medium text-slate-600">
-                              {job.applicantsCount === 0
-                                ? 'Be the first to apply'
-                                : `${job.applicantsCount} applicants in sprint`}
-                            </span>
-                            <button
-                              type="button"
-                              onClick={() => setInspectingJob(job)}
-                              className="rounded-[6px] bg-[#1F53C4] px-3.5 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-[#1944A3]"
-                            >
-                              view job details
-                            </button>
-                          </div>
-                        </article>
-                      ))}
+                              <h2 className="mt-3 text-base font-bold text-[#0F172A]">
+                                {job.title}
+                              </h2>
+
+                              <p className="mt-1.5 text-xs leading-relaxed text-slate-600">
+                                {job.description}
+                              </p>
+
+                              <div className="mt-4 rounded-lg bg-[#F5F7F9] px-3.5 py-2.5">
+                                <div className="flex items-center justify-between gap-2 text-[10px]">
+                                  <span className="font-medium text-slate-600">
+                                    Required sprint to apply
+                                  </span>
+                                  <span
+                                    className={
+                                      isApplied
+                                        ? 'font-semibold text-emerald-700'
+                                        : job.sprintBadgeTone === 'teal'
+                                          ? 'font-semibold text-[#0B7B71]'
+                                          : 'font-semibold text-[#1F53C4]'
+                                    }
+                                  >
+                                    {isApplied ? 'Applied' : job.sprintBadge}
+                                  </span>
+                                </div>
+                                <p className="mt-1 text-xs font-bold text-[#0F172A]">
+                                  {job.sprintName}
+                                </p>
+                              </div>
+                            </div>
+
+                            <div className="mt-4 flex flex-col gap-2 pt-1 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between">
+                              <span className="text-[10px] font-medium text-slate-600">
+                                {isApplied
+                                  ? 'Applied · Sprint submitted'
+                                  : job.applicantsCount === 0
+                                    ? 'Be the first to apply'
+                                    : `${job.applicantsCount} applicants in sprint`}
+                              </span>
+                              <div className="flex flex-wrap items-center justify-end gap-2 self-end sm:self-auto">
+                                {isApplied &&
+                                  duplicateRecord &&
+                                  isSubmissionReportPublished(
+                                    duplicateRecord,
+                                  ) && (
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        openReport(duplicateRecord.reportId)
+                                      }
+                                      className="rounded-[6px] border border-[#0B7B71] bg-white px-3 py-1.5 text-xs font-semibold text-[#0B7B71] transition-colors hover:bg-[#E6F4F2]"
+                                    >
+                                      View feedback
+                                    </button>
+                                  )}
+                                <button
+                                  type="button"
+                                  onClick={() => void handleInspectJob(job)}
+                                  className="rounded-[6px] bg-[#1F53C4] px-3.5 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-[#1944A3]"
+                                >
+                                  view job details
+                                </button>
+                              </div>
+                            </div>
+                          </article>
+                        );
+                      })}
                     </div>
                   )}
                 </>
@@ -2169,52 +2259,106 @@ export function CandidateDashboard() {
                 <div className="space-y-4">
                   <button
                     type="button"
-                    onClick={() => setInspectingJob(null)}
+                    onClick={() => {
+                      setInspectingJob(null);
+                      setDetailJob(null);
+                    }}
                     className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-700 hover:text-[#0F172A]"
                   >
                     <ArrowLeft className="h-3.5 w-3.5" />
                     <span>Back to job openings</span>
                   </button>
 
-                  <div className="rounded-xl border border-slate-200/70 bg-white p-6">
-                    <div className="flex flex-wrap items-start justify-between gap-4">
-                      <div>
-                        <div className="flex items-center gap-2.5">
-                          <span className="rounded-full bg-[#DCECE9] px-2.5 py-0.5 text-[10px] font-semibold text-[#0B7B71]">
-                            {inspectingJob.trackLabel}
-                          </span>
-                          <span className="text-[11px] font-medium text-slate-600">
-                            {inspectingJob.durationLabel}
-                          </span>
+                  {(() => {
+                    const duplicateRecord = findDuplicateSubmissionForJob(
+                      uniqueSubmissions,
+                      activeJob,
+                      fingerprintsByJobId[activeJob.id],
+                    );
+                    const isApplied =
+                      Boolean(duplicateRecord) ||
+                      submittedSprintIds.includes(activeJob.sprintId);
+
+                    return (
+                      <div className="rounded-xl border border-slate-200/70 bg-white p-6">
+                        <div className="flex flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-start sm:justify-between sm:gap-4">
+                          <div className="min-w-0">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="rounded-full bg-[#DCECE9] px-2.5 py-0.5 text-[10px] font-semibold text-[#0B7B71]">
+                                {activeJob.trackLabel}
+                              </span>
+                              {isApplied && (
+                                <span className="rounded-full bg-emerald-100 px-2.5 py-0.5 text-[10px] font-semibold text-emerald-800">
+                                  Applied
+                                </span>
+                              )}
+                              {isLoadingJobDetails && (
+                                <span className="rounded-full bg-slate-100 px-2.5 py-0.5 text-[10px] font-medium text-slate-600">
+                                  Syncing rubric...
+                                </span>
+                              )}
+                              <span className="text-[11px] font-medium text-slate-600">
+                                {activeJob.durationLabel}
+                              </span>
+                            </div>
+
+                            <h2 className="mt-2.5 text-xl font-bold text-[#0F172A]">
+                              {activeJob.sprintName}
+                            </h2>
+                            <p className="mt-1 text-xs leading-relaxed text-slate-600">
+                              {activeJob.description}
+                            </p>
+                          </div>
+
+                          <div className="flex flex-wrap items-center justify-end gap-2 self-end sm:self-auto">
+                            {isApplied &&
+                              duplicateRecord &&
+                              isSubmissionReportPublished(
+                                duplicateRecord,
+                              ) && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    openReport(duplicateRecord.reportId)
+                                  }
+                                  className="rounded-[6px] border border-[#0B7B71] bg-white px-4 py-2 text-xs font-semibold text-[#0B7B71] transition-colors hover:bg-[#E6F4F2]"
+                                >
+                                  View feedback
+                                </button>
+                              )}
+                            <button
+                              type="button"
+                              disabled={isApplied}
+                              onClick={() => void beginSprintSession(activeJob)}
+                              className={`inline-flex items-center gap-1.5 rounded-[6px] px-4 py-2 text-xs font-semibold transition-colors ${
+                                isApplied
+                                  ? 'cursor-not-allowed bg-emerald-50 text-emerald-800 ring-1 ring-emerald-200'
+                                  : 'bg-[#0B7B71] text-white hover:bg-[#09645C]'
+                              }`}
+                            >
+                              {isApplied ? (
+                                <Check className="h-3.5 w-3.5" />
+                              ) : (
+                                <Play className="h-3 w-3 fill-current" />
+                              )}
+                              <span>
+                                {isApplied ? 'Applied' : 'Begin assessment'}
+                              </span>
+                            </button>
+                          </div>
                         </div>
-
-                        <h2 className="mt-2.5 text-xl font-bold text-[#0F172A]">
-                          {inspectingJob.sprintName}
-                        </h2>
-                        <p className="mt-1 text-xs leading-relaxed text-slate-600">
-                          {inspectingJob.description}
-                        </p>
                       </div>
-
-                      <button
-                        type="button"
-                        onClick={() => beginSprintSession(inspectingJob)}
-                        className="inline-flex items-center gap-1.5 rounded-[6px] bg-[#0B7B71] px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-[#09645C]"
-                      >
-                        <Play className="h-3 w-3 fill-current" />
-                        <span>Begin assessment</span>
-                      </button>
-                    </div>
-                  </div>
+                    );
+                  })()}
 
                   <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
-                    <div className="rounded-xl border border-slate-200/70 bg-white p-6 lg:col-span-7">
+                    <div className="min-w-0 rounded-xl border border-slate-200/70 bg-white p-6 lg:col-span-7">
                       <h3 className="text-sm font-bold text-[#0F172A]">
                         Role instructions
                       </h3>
 
                       <ul className="mt-3 space-y-2.5 text-xs leading-relaxed text-slate-700">
-                        {inspectingJob.instructions.map((step) => (
+                        {activeJob.instructions.map((step) => (
                           <li key={step} className="flex items-start gap-2.5">
                             <span className="mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full bg-slate-500" />
                             <span>{step}</span>
@@ -2227,12 +2371,12 @@ export function CandidateDashboard() {
                           Starter resources
                         </h4>
                         <div className="mt-2.5 space-y-2">
-                          {inspectingJob.starterResources.map((res) => (
+                          {activeJob.starterResources.map((res) => (
                             <div
                               key={res.file}
-                              className="flex items-center justify-between rounded-[6px] border border-slate-200/80 bg-[#F8FAFC] px-3 py-2 text-xs"
+                              className="flex flex-wrap items-center justify-between gap-2 rounded-[6px] border border-slate-200/80 bg-[#F8FAFC] px-3 py-2 text-xs"
                             >
-                              <span className="font-mono text-[11px] font-medium text-[#0F172A]">
+                              <span className="break-all font-mono text-[11px] font-medium text-[#0F172A]">
                                 {res.file}
                               </span>
                               <span className="text-[10px] font-medium text-slate-600">
@@ -2244,7 +2388,7 @@ export function CandidateDashboard() {
                       </div>
                     </div>
 
-                    <div className="rounded-xl border border-slate-200/70 bg-white p-6 lg:col-span-5">
+                    <div className="min-w-0 rounded-xl border border-slate-200/70 bg-white p-6 lg:col-span-5">
                       <div className="flex items-center justify-between gap-2">
                         <h3 className="text-sm font-bold text-[#0F172A]">
                           Evaluation rubric
@@ -2255,14 +2399,14 @@ export function CandidateDashboard() {
                       </div>
 
                       <div className="mt-3.5 space-y-3">
-                        {inspectingJob.rubric.map((criterion) => (
+                        {activeJob.rubric.map((criterion) => (
                           <div
                             key={criterion.title}
                             className="rounded-lg border border-slate-200/70 bg-[#F8FAFC] p-3.5"
                           >
                             <div className="flex items-center justify-between gap-2 text-xs font-bold text-[#0F172A]">
                               <span>{criterion.title}</span>
-                              <span className="text-[#0B7B71]">
+                              <span className="shrink-0 text-[#0B7B71]">
                                 {criterion.weight}
                               </span>
                             </div>
@@ -2279,11 +2423,10 @@ export function CandidateDashboard() {
             </div>
           )}
 
-          {/* VIEW 3: ASSESSMENTS */}
           {activeNav === 'assessments' && (
             <div className="space-y-4">
-              <div className="flex flex-wrap items-start justify-between gap-4">
-                <div>
+              <div className="flex flex-col gap-2.5 sm:flex-row sm:flex-wrap sm:items-start sm:justify-between sm:gap-4">
+                <div className="min-w-0">
                   <h1 className="text-xl font-bold tracking-tight text-[#0F172A]">
                     Assessments
                   </h1>
@@ -2296,7 +2439,7 @@ export function CandidateDashboard() {
                 <button
                   type="button"
                   onClick={() => handleNavClick('job-openings')}
-                  className="inline-flex items-center gap-1.5 rounded-[6px] bg-[#0B7B71] px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-[#09645C]"
+                  className="inline-flex w-fit shrink-0 items-center gap-1.5 self-end rounded-[6px] bg-[#0B7B71] px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-[#09645C] sm:self-auto"
                 >
                   <Briefcase className="h-3.5 w-3.5" />
                   <span>Browse job openings</span>
@@ -2350,14 +2493,14 @@ export function CandidateDashboard() {
                     </p>
                   </div>
                 ) : visibleAssessments.length === 0 ? (
-                  <div className="mt-4 rounded-xl border border-dashed border-slate-200 bg-[#FAFBFB] px-6 py-12 text-center">
-                    <ClipboardCheck className="mx-auto h-6 w-6 text-slate-400" />
+                  <div className="mt-4 flex flex-col rounded-xl border border-dashed border-slate-200 bg-[#FAFBFB] px-6 py-12 text-left sm:items-center sm:text-center">
+                    <ClipboardCheck className="h-6 w-6 text-slate-400 sm:mx-auto" />
                     <h2 className="mt-2.5 text-xs font-bold text-[#0F172A]">
                       {assessmentFilter === 'All'
                         ? 'No assessments yet'
                         : `No ${assessmentFilter.toLowerCase()} assessments`}
                     </h2>
-                    <p className="mx-auto mt-1 max-w-md text-[11px] leading-relaxed text-slate-600">
+                    <p className="mt-1 max-w-md text-[11px] leading-relaxed text-slate-600 sm:mx-auto">
                       You have not started or submitted any micro-sprints yet.
                       Select an open role to begin an assessment in the
                       workspace.
@@ -2365,7 +2508,7 @@ export function CandidateDashboard() {
                     <button
                       type="button"
                       onClick={() => handleNavClick('job-openings')}
-                      className="mt-4 inline-flex items-center gap-1.5 rounded-[6px] bg-[#0B7B71] px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-[#09645C]"
+                      className="mt-4 inline-flex w-fit shrink-0 items-center gap-1.5 self-end rounded-[6px] bg-[#0B7B71] px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-[#09645C] sm:self-center"
                     >
                       <Play className="h-3 w-3 fill-current" />
                       <span>Browse job openings</span>
@@ -2376,7 +2519,7 @@ export function CandidateDashboard() {
                     {visibleAssessments.map((item) => (
                       <div
                         key={item.id}
-                        className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-slate-200/60 bg-[#FAFBFB] px-4 py-3.5"
+                        className="flex flex-col gap-2.5 rounded-xl border border-slate-200/60 bg-[#FAFBFB] px-4 py-3.5 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between sm:gap-4"
                       >
                         <div className="min-w-0 flex-1">
                           <h2 className="text-sm font-bold text-[#0F172A]">
@@ -2396,7 +2539,7 @@ export function CandidateDashboard() {
                         <button
                           type="button"
                           onClick={() => handleAssessmentAction(item)}
-                          className="rounded-[6px] bg-[#0B7B71] px-3.5 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-[#09645C]"
+                          className="w-fit shrink-0 self-end rounded-[6px] bg-[#0B7B71] px-3.5 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-[#09645C] sm:self-auto"
                         >
                           {item.actionLabel}
                         </button>
@@ -2408,26 +2551,39 @@ export function CandidateDashboard() {
             </div>
           )}
 
-          {/* VIEW 4: FEEDBACK REPORT */}
           {activeNav === 'feedback-report' && (
             <div className="space-y-4">
-              <div className="flex flex-wrap items-center justify-between gap-3">
-                <p className="text-[11px] font-medium text-slate-600">
-                  {activeReport?.breadcrumbTrail ||
-                    'Openings > Sprint > Submitted > Feedback Report'}
-                </p>
+              <div className="rounded-xl border border-slate-200/70 bg-white p-5 sm:p-6">
+                <div className="flex flex-wrap items-start justify-between gap-4 md:flex-nowrap">
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="inline-flex items-center gap-1.5 rounded-full bg-amber-50 px-2.5 py-0.5 text-[11px] font-semibold text-amber-700">
+                        {activeReport
+                          ? activeReport.badgeText
+                          : 'Pending admin review'}
+                      </span>
+                      <span className="text-[11px] font-medium text-slate-500">
+                        {activeReport?.metaSummary ||
+                          'Openings > Sprint > Submitted > Feedback Report'}
+                      </span>
+                    </div>
 
-                {reportList.length > 0 && (
-                  <div className="flex items-center gap-2 text-xs">
-                    <span className="text-[11px] font-medium text-slate-600">
-                      Previous reports:
-                    </span>
-                    <div className="relative">
+                    <h1 className="mt-2.5 text-lg font-bold tracking-tight text-[#0F172A]">
+                      {activeReport?.title || 'Assessment Report'}
+                    </h1>
+                    <p className="mt-1 text-xs text-slate-600">
+                      {activeReport?.breadcrumbTrail ||
+                        'Remote · Frontend developer — Practical Micro-Sprint · Workspace submission'}
+                    </p>
+                  </div>
+
+                  {reportList.length > 0 && (
+                    <div className="relative w-full shrink-0 md:w-72">
                       <select
                         aria-label="Previous reports"
                         value={selectedReportId}
                         onChange={(e) => openReport(e.target.value)}
-                        className="appearance-none rounded-[6px] border border-slate-200/90 bg-white py-1.5 pr-7 pl-3 text-[11px] font-medium text-[#0F172A] focus:border-[#0B7B71] focus:outline-none"
+                        className="w-full appearance-none truncate rounded-lg border border-slate-200 bg-white py-2 pr-8 pl-3 text-xs font-medium text-[#0F172A] focus:border-[#0B7B71] focus:outline-none"
                       >
                         {reportList.map((r) => (
                           <option key={r.id} value={r.id}>
@@ -2435,33 +2591,35 @@ export function CandidateDashboard() {
                           </option>
                         ))}
                       </select>
-                      <ChevronDown className="pointer-events-none absolute top-1/2 right-2 h-3.5 w-3.5 -translate-y-1/2 text-slate-500" />
+                      <ChevronDown className="pointer-events-none absolute top-1/2 right-2.5 h-3.5 w-3.5 -translate-y-1/2 text-slate-500" />
                     </div>
-                  </div>
-                )}
+                  )}
+                </div>
               </div>
 
               {!activeReport ? (
                 <div className="rounded-xl border border-slate-200/70 bg-white p-6 sm:p-8">
-                  <div className="flex flex-col items-center justify-center rounded-xl border border-dashed border-slate-200 bg-[#FAFBFB] px-6 py-12 text-center">
+                  <div className="flex flex-col items-start justify-center rounded-xl border border-dashed border-slate-200 bg-[#FAFBFB] px-6 py-12 text-left sm:items-center sm:text-center">
                     <div className="flex h-16 w-16 items-center justify-center rounded-full border-4 border-slate-200 bg-white">
-                      <span className="text-xs font-extrabold text-[#0B7B71]">
-                        0/100
+                      <span className="text-xs font-extrabold text-amber-600">
+                        {pendingReviewCount > 0 ? 'Pending' : '0/100'}
                       </span>
                     </div>
 
                     <h2 className="mt-4 text-base font-bold text-[#0F172A]">
-                      No feedback report yet
+                      {pendingReviewCount > 0
+                        ? 'Feedback report pending admin review'
+                        : 'No feedback report yet'}
                     </h2>
                     <p className="mt-1 max-w-md text-xs leading-relaxed text-slate-600">
-                      No assessment has been completed and verified yet. Once you
-                      submit a sprint and receive assessor feedback, your
-                      detailed rubric breakdown will appear here.
+                      {pendingReviewCount > 0
+                        ? 'Your sprint has been submitted. Scores and rubric feedback will appear here once an admin grades and publishes your review.'
+                        : 'No assessment has been completed and verified yet. Once you submit a sprint and receive assessor feedback, your detailed rubric breakdown will appear here.'}
                     </p>
                     <button
                       type="button"
                       onClick={() => handleNavClick('job-openings')}
-                      className="mt-5 inline-flex items-center gap-2 rounded-[6px] bg-[#0B7B71] px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-[#09645C]"
+                      className="mt-5 inline-flex w-fit shrink-0 items-center gap-2 self-end rounded-[6px] bg-[#0B7B71] px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-[#09645C] sm:self-center"
                     >
                       <Play className="h-3.5 w-3.5 fill-current" />
                       <span>Browse job openings</span>
@@ -2471,8 +2629,8 @@ export function CandidateDashboard() {
               ) : (
                 <>
                   <div className="rounded-xl border border-slate-200/70 bg-white p-5">
-                    <div className="flex flex-wrap items-center justify-between gap-4">
-                      <div className="flex items-center gap-4">
+                    <div className="flex flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between sm:gap-4">
+                      <div className="flex min-w-0 items-center gap-4">
                         <div
                           className="flex h-14 w-14 shrink-0 items-center justify-center rounded-full p-[3px]"
                           style={{
@@ -2484,13 +2642,13 @@ export function CandidateDashboard() {
                           </div>
                         </div>
 
-                        <div>
+                        <div className="min-w-0">
                           <span className="inline-block rounded-full bg-[#DCECE9] px-2.5 py-0.5 text-[10px] font-semibold text-[#0B7B71]">
                             {activeReport.badgeText}
                           </span>
-                          <h1 className="mt-1.5 text-lg font-bold text-[#0F172A]">
+                          <h2 className="mt-1.5 text-lg font-bold text-[#0F172A]">
                             {activeReport.title}
-                          </h1>
+                          </h2>
                           <p className="mt-0.5 text-[11px] text-slate-600">
                             {activeReport.metaSummary}
                           </p>
@@ -2500,7 +2658,7 @@ export function CandidateDashboard() {
                       <button
                         type="button"
                         onClick={handleDownloadSummary}
-                        className="inline-flex items-center gap-1.5 rounded-[6px] bg-[#0B7B71] px-3.5 py-2 text-xs font-semibold text-white transition-colors hover:bg-[#09645C]"
+                        className="inline-flex w-fit shrink-0 items-center gap-1.5 self-end rounded-[6px] bg-[#0B7B71] px-3.5 py-2 text-xs font-semibold text-white transition-colors hover:bg-[#09645C] sm:self-auto"
                       >
                         <Download className="h-3.5 w-3.5" />
                         <span>Download feedback summary</span>
@@ -2509,7 +2667,7 @@ export function CandidateDashboard() {
                   </div>
 
                   <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
-                    <div className="space-y-4 lg:col-span-7">
+                    <div className="min-w-0 space-y-4 lg:col-span-7">
                       <section className="rounded-xl border border-slate-200/70 bg-white p-5">
                         <div className="flex items-center justify-between gap-2">
                           <h2 className="text-sm font-bold text-[#0F172A]">
@@ -2555,7 +2713,7 @@ export function CandidateDashboard() {
                       </section>
 
                       <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-                        <section className="rounded-xl border border-slate-200/70 bg-white p-5">
+                        <section className="min-w-0 rounded-xl border border-slate-200/70 bg-white p-5">
                           <div className="flex items-center gap-1.5 text-xs font-bold text-[#0F172A]">
                             <ThumbsUp className="h-3.5 w-3.5 text-[#0F172A]" />
                             <span>Strengths</span>
@@ -2565,7 +2723,7 @@ export function CandidateDashboard() {
                           </p>
                         </section>
 
-                        <section className="rounded-xl border border-slate-200/70 bg-white p-5">
+                        <section className="min-w-0 rounded-xl border border-slate-200/70 bg-white p-5">
                           <div className="flex items-center gap-1.5 text-xs font-bold text-[#0F172A]">
                             <TrendingUp className="h-3.5 w-3.5 text-[#1F53C4]" />
                             <span>Next improvements</span>
@@ -2577,7 +2735,7 @@ export function CandidateDashboard() {
                       </div>
                     </div>
 
-                    <div className="space-y-4 lg:col-span-5">
+                    <div className="min-w-0 space-y-4 lg:col-span-5">
                       <section className="rounded-xl border border-slate-200/70 bg-white p-5">
                         <div className="flex items-center gap-2 text-xs font-bold text-[#0F172A]">
                           <ShieldCheck className="h-4 w-4 text-[#0B7B71]" />
@@ -2619,7 +2777,6 @@ export function CandidateDashboard() {
             </div>
           )}
 
-          {/* VIEW 5: PROFILE */}
           {activeNav === 'profile' && (
             <div className="space-y-4">
               <section className="rounded-xl border border-slate-200/70 bg-white p-5">
@@ -2655,131 +2812,15 @@ export function CandidateDashboard() {
                 </div>
               </section>
 
-              <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
-                <div className="space-y-4 lg:col-span-7">
-                  <section className="rounded-xl border border-slate-200/70 bg-white p-5">
-                    <div className="flex items-center justify-between gap-2">
-                      <h3 className="text-sm font-bold text-[#0F172A]">
-                        Verified micro-sprints
-                      </h3>
-                      <span className="text-[11px] font-medium text-slate-600">
-                        {verifiedMicroSprints.length} completed
-                      </span>
-                    </div>
-
-                    {verifiedMicroSprints.length === 0 ? (
-                      <div className="mt-3.5 rounded-lg border border-dashed border-slate-200 bg-[#FAFBFB] px-4 py-6 text-center">
-                        <p className="text-xs font-semibold text-[#0F172A]">
-                          No verified micro-sprints yet
-                        </p>
-                        <p className="mt-1 text-[11px] text-slate-600">
-                          Complete and verify your first practical sprint to
-                          earn a verified badge on your profile.
-                        </p>
-                      </div>
-                    ) : (
-                      <div className="mt-3.5 space-y-2.5">
-                        {verifiedMicroSprints.map((sprint) => (
-                          <button
-                            key={sprint.id}
-                            type="button"
-                            onClick={() => openReport(sprint.reportId)}
-                            className="flex w-full items-center justify-between gap-3 rounded-lg bg-[#F5F7F9] px-4 py-3 text-left transition-colors hover:bg-[#EDF1F5]"
-                          >
-                            <div className="min-w-0">
-                              <p className="text-xs font-bold text-[#0F172A]">
-                                {sprint.title}
-                              </p>
-                              <p className="mt-0.5 text-[11px] text-slate-600">
-                                {sprint.subtitle}
-                              </p>
-                            </div>
-
-                            <span
-                              className={`shrink-0 rounded-full px-2.5 py-0.5 text-[10px] font-semibold text-white ${
-                                sprint.badgeTone === 'teal'
-                                  ? 'bg-[#0B7B71]'
-                                  : 'bg-[#1F53C4]'
-                              }`}
-                            >
-                              {sprint.scoreLabel}
-                            </span>
-                          </button>
-                        ))}
-                      </div>
-                    )}
-                  </section>
-
-                  <section className="rounded-xl border border-slate-200/70 bg-white p-5">
-                    <div className="flex items-center justify-between gap-2">
-                      <h3 className="text-sm font-bold text-[#0F172A]">
-                        Demonstrated skills
-                      </h3>
-                      <span className="text-[11px] font-medium text-slate-600">
-                        {demonstratedSkills.length} verified
-                      </span>
-                    </div>
-
-                    {demonstratedSkills.length === 0 ? (
-                      <p className="mt-2.5 text-xs text-slate-600">
-                        Verified skills will appear automatically as you complete
-                        micro-sprints.
-                      </p>
-                    ) : (
-                      <div className="mt-3 flex flex-wrap gap-2">
-                        {demonstratedSkills.map((skill) => (
-                          <span
-                            key={skill}
-                            className="rounded-full bg-[#DCECE9] px-3 py-1 text-xs font-medium text-[#0F172A]"
-                          >
-                            {skill}
-                          </span>
-                        ))}
-                      </div>
-                    )}
-                  </section>
-
-                  <section className="rounded-xl border border-slate-200/70 bg-white p-5">
-                    <div className="flex items-center justify-between gap-2">
-                      <h3 className="text-sm font-bold text-[#0F172A]">
-                        Preferred sprint tracks
-                      </h3>
-                      <span className="text-[11px] font-medium text-slate-600">
-                        {selectedTracks.length} active
-                      </span>
-                    </div>
-
-                    <div className="mt-3 flex flex-wrap gap-2">
-                      {ALL_TRACKS.map((trackOption) => {
-                        const trackName = resolveTrackOptionLabel(trackOption);
-                        const trackKey = resolveTrackOptionKey(trackOption);
-                        const active = selectedTracks.includes(trackName);
-                        return (
-                          <button
-                            key={trackKey}
-                            type="button"
-                            onClick={() => toggleProfileTrack(trackOption)}
-                            className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-medium transition-colors ${
-                              active
-                                ? 'bg-[#0B7B71] font-semibold text-white'
-                                : 'bg-[#F5F7F9] text-slate-700 hover:bg-slate-200/70'
-                            }`}
-                          >
-                            {active ? (
-                              <Check className="h-3 w-3" />
-                            ) : (
-                              <Plus className="h-3 w-3" />
-                            )}
-                            <span>{trackName}</span>
-                          </button>
-                        );
-                      })}
-                    </div>
-                  </section>
-                </div>
-
-                <div className="space-y-3.5 rounded-xl border border-slate-200/70 bg-white p-5 lg:col-span-5">
-                  <h3 className="text-sm font-bold text-[#0F172A]">Profile</h3>
+              <div className="flex flex-col gap-4 lg:grid lg:grid-cols-12">
+                {/* 1. Profile card — first on mobile, right column on desktop */}
+                <div className="order-1 min-w-0 space-y-3.5 rounded-xl border border-slate-200/70 bg-white p-5 lg:order-none lg:col-span-5 lg:col-start-8 lg:row-start-1">
+                  <div className="flex items-center justify-between gap-2">
+                    <h3 className="text-sm font-bold text-[#0F172A]">Profile</h3>
+                    <span className="text-[10px] font-medium text-slate-500">
+                      Auto-saved
+                    </span>
+                  </div>
 
                   <div>
                     <label
@@ -2890,6 +2931,100 @@ export function CandidateDashboard() {
                     </select>
                   </div>
                 </div>
+
+                {/* 2. Preferred sprint tracks — second on mobile, left bottom on desktop */}
+                <section className="order-2 min-w-0 rounded-xl border border-slate-200/70 bg-white p-5 lg:order-none lg:col-span-7 lg:col-start-1 lg:row-start-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <h3 className="text-sm font-bold text-[#0F172A]">
+                      Preferred sprint tracks
+                    </h3>
+                    <span className="text-[11px] font-medium text-slate-600">
+                      {selectedTracks.length} active
+                    </span>
+                  </div>
+
+                  <div className="mt-3 flex flex-wrap gap-2">
+                    {ALL_TRACKS.map((trackOption) => {
+                      const trackName = resolveTrackOptionLabel(trackOption);
+                      const trackKey = resolveTrackOptionKey(trackOption);
+                      const active = selectedTracks.includes(trackName);
+                      return (
+                        <button
+                          key={trackKey}
+                          type="button"
+                          aria-pressed={active}
+                          onClick={() => toggleProfileTrack(trackOption)}
+                          className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-medium transition-colors ${
+                            active
+                              ? 'bg-[#0B7B71] font-semibold text-white'
+                              : 'bg-[#F5F7F9] text-slate-700 hover:bg-slate-200/70'
+                          }`}
+                        >
+                          {active ? (
+                            <Check className="h-3 w-3" />
+                          ) : (
+                            <Plus className="h-3 w-3" />
+                          )}
+                          <span>{trackName}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </section>
+
+                {/* 3. Verified micro-sprints — third on mobile, left top on desktop */}
+                <section className="order-3 min-w-0 rounded-xl border border-slate-200/70 bg-white p-5 lg:order-none lg:col-span-7 lg:col-start-1 lg:row-start-1">
+                  <div className="flex items-center justify-between gap-2">
+                    <h3 className="text-sm font-bold text-[#0F172A]">
+                      Verified micro-sprints
+                    </h3>
+                    <span className="text-[11px] font-medium text-slate-600">
+                      {verifiedMicroSprints.length} completed
+                    </span>
+                  </div>
+
+                  {verifiedMicroSprints.length === 0 ? (
+                    <div className="mt-3.5 rounded-lg border border-dashed border-slate-200 bg-[#FAFBFB] px-4 py-6 text-center">
+                      <p className="text-xs font-semibold text-[#0F172A]">
+                        No verified micro-sprints yet
+                      </p>
+                      <p className="mt-1 text-[11px] text-slate-600">
+                        Complete and verify your first practical sprint to earn a
+                        verified badge on your profile.
+                      </p>
+                    </div>
+                  ) : (
+                    <div className="mt-3.5 space-y-2.5">
+                      {verifiedMicroSprints.map((sprint) => (
+                        <button
+                          key={sprint.id}
+                          type="button"
+                          onClick={() => openReport(sprint.reportId)}
+                          className="flex w-full items-center justify-between gap-3 rounded-lg bg-[#F5F7F9] px-4 py-3 text-left transition-colors hover:bg-[#EDF1F5]"
+                        >
+                          <div className="min-w-0">
+                            <p className="truncate text-xs font-bold text-[#0F172A]">
+                              {sprint.title}
+                            </p>
+                            <p className="mt-0.5 text-[11px] text-slate-600">
+                              {sprint.subtitle}
+                            </p>
+                          </div>
+
+                          <span
+                            className={`shrink-0 rounded-full px-2.5 py-0.5 text-[10px] font-semibold text-white ${
+                              sprint.badgeTone === 'teal'
+                                ? 'bg-[#0B7B71]'
+                                : 'bg-[#1F53C4]'
+                            }`}
+                          >
+                            {sprint.scoreLabel}
+                          </span>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </section>
               </div>
             </div>
           )}
@@ -2898,3 +3033,5 @@ export function CandidateDashboard() {
     </div>
   );
 }
+
+export default CandidateDashboard;

@@ -29,6 +29,29 @@ export interface SubmittedFileSnapshot {
   content: string;
 }
 
+export type SubmissionReportStatus = 'pending_review' | 'graded' | 'published';
+
+export interface PublishedCriterionScore {
+  label: string;
+  weight: string;
+  score: number;
+  maxScore: number;
+  note: string;
+  barColor?: 'teal' | 'blue';
+}
+
+export interface PublishedReportPayload {
+  published: boolean;
+  publishedAt?: string;
+  publishedBy?: string;
+  overallScore: number;
+  badgeText?: string;
+  reviewerNote?: string;
+  strengths?: string;
+  improvements?: string;
+  criteria?: PublishedCriterionScore[];
+}
+
 export interface SprintSubmissionRecord {
   submissionId: string;
   sprintId: string;
@@ -43,11 +66,17 @@ export interface SprintSubmissionRecord {
   notes?: string;
   approachExplanation?: string;
   uxCanvas?: UxCanvasSubmission;
+  // Admin grading & publish fields
+  reportStatus?: SubmissionReportStatus;
+  reportPublished?: boolean;
+  publishedAt?: string;
+  publishedReport?: PublishedReportPayload;
 }
 
 export interface SubmissionMetrics {
   submissionsCount: number;
   verifiedCount: number;
+  publishedCount: number;
   records: SprintSubmissionRecord[];
 }
 
@@ -68,6 +97,15 @@ function parseSubmissionStorage(
   } catch {
     return {};
   }
+}
+
+function getRecordRecencyKey(record: SprintSubmissionRecord): string {
+  return (
+    record.publishedReport?.publishedAt ||
+    record.publishedAt ||
+    record.submittedAt ||
+    ''
+  );
 }
 
 function readSubmissionsMap(): Record<string, SprintSubmissionRecord> {
@@ -97,7 +135,8 @@ function readSubmissionsMap(): Record<string, SprintSubmissionRecord> {
     const existing = merged[key];
     if (
       !existing ||
-      (record?.submittedAt || '').localeCompare(existing.submittedAt || '') >= 0
+      getRecordRecencyKey(record).localeCompare(getRecordRecencyKey(existing)) >=
+        0
     ) {
       merged[key] = record;
     }
@@ -150,15 +189,30 @@ function notifySubmissionsUpdated(): void {
   }
 }
 
+export function isSubmissionReportPublished(
+  record: SprintSubmissionRecord | null | undefined,
+): boolean {
+  if (!record) return false;
+  if (record.publishedReport?.published === true) return true;
+  if (record.reportPublished === true) return true;
+  if (record.reportStatus === 'published') return true;
+  return false;
+}
+
 export function saveSprintSubmission(
   record: SprintSubmissionRecord,
 ): SprintSubmissionRecord {
+  const isPublished = isSubmissionReportPublished(record);
   const normalized: SprintSubmissionRecord = {
     ...record,
     submissionId: record.submissionId || `sub-${Date.now()}`,
     reportId: record.reportId || record.submissionId || `report-${Date.now()}`,
     submittedAt: record.submittedAt || new Date().toISOString(),
     files: Array.isArray(record.files) ? record.files : [],
+    reportStatus: isPublished
+      ? 'published'
+      : (record.reportStatus ?? 'pending_review'),
+    reportPublished: isPublished,
   };
 
   const map = readSubmissionsMap();
@@ -187,6 +241,53 @@ export function writeCompletedSprintSubmission(
   return saveSprintSubmission({
     ...record,
     files: record.files ?? [],
+    reportStatus: record.reportStatus ?? 'pending_review',
+    reportPublished: false,
+    publishedReport: undefined,
+  });
+}
+
+export function publishSubmissionReport(
+  submissionIdOrReportId: string,
+  payload: Omit<PublishedReportPayload, 'published'>,
+): SprintSubmissionRecord | null {
+  const existing = getSprintSubmissionById(submissionIdOrReportId);
+  if (!existing) return null;
+
+  const publishedAt = payload.publishedAt || new Date().toISOString();
+  const clampedScore = Math.max(
+    0,
+    Math.min(100, Math.round(payload.overallScore)),
+  );
+
+  return saveSprintSubmission({
+    ...existing,
+    reportStatus: 'published',
+    reportPublished: true,
+    publishedAt,
+    publishedReport: {
+      ...payload,
+      published: true,
+      publishedAt,
+      overallScore: clampedScore,
+    },
+  });
+}
+
+export function unpublishSubmissionReport(
+  submissionIdOrReportId: string,
+): SprintSubmissionRecord | null {
+  const existing = getSprintSubmissionById(submissionIdOrReportId);
+  if (!existing) return null;
+
+  return saveSprintSubmission({
+    ...existing,
+    reportStatus: existing.publishedReport ? 'graded' : 'pending_review',
+    reportPublished: false,
+    publishedAt: undefined,
+    publishedReport: existing.publishedReport
+      ? { ...existing.publishedReport, published: false }
+      : undefined,
   });
 }
 
@@ -220,6 +321,10 @@ export function readAllSprintSubmissions(): SprintSubmissionRecord[] {
   );
 }
 
+export function readPublishedSprintSubmissions(): SprintSubmissionRecord[] {
+  return readAllSprintSubmissions().filter(isSubmissionReportPublished);
+}
+
 export function readSubmissionRecordsBySprintId(): Record<
   string,
   SubmissionMetrics
@@ -234,19 +339,17 @@ export function readSubmissionRecordsBySprintId(): Record<
     const bucket = grouped[sprintKey] ?? {
       submissionsCount: 0,
       verifiedCount: 0,
+      publishedCount: 0,
       records: [],
     };
 
-    const pct =
-      record.totalDeliverables > 0
-        ? Math.round(
-            (record.completedDeliverables / record.totalDeliverables) * 100,
-          )
-        : 0;
-
     bucket.submissionsCount += 1;
-    if (pct >= 70 && record.completedDeliverables > 0) {
-      bucket.verifiedCount += 1;
+    if (isSubmissionReportPublished(record)) {
+      bucket.publishedCount += 1;
+      const score = record.publishedReport?.overallScore ?? 0;
+      if (score >= 70) {
+        bucket.verifiedCount += 1;
+      }
     }
     bucket.records.push(record);
     grouped[sprintKey] = bucket;

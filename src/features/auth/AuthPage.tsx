@@ -41,7 +41,7 @@ type AuthScreen =
   | 'signup'
   | 'verify-email'
   | 'forgot'
-  | 'check-email'
+  | 'verify-reset-code'
   | 'reset';
 
 const OTP_LENGTH = 6;
@@ -58,6 +58,11 @@ function isUnverifiedEmailError(err: unknown): boolean {
     msg.includes('not verified') ||
     msg.includes('verify your email')
   );
+}
+
+function codeToDigits(code: string): string[] {
+  const digits = code.replace(/\D/g, '').slice(0, OTP_LENGTH).split('');
+  return Array.from({ length: OTP_LENGTH }, (_, idx) => digits[idx] ?? '');
 }
 
 export function AuthPage() {
@@ -79,6 +84,10 @@ export function AuthPage() {
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [resetCode, setResetCode] = useState('');
+  const [resetOtpDigits, setResetOtpDigits] = useState<string[]>(() =>
+    Array(OTP_LENGTH).fill(''),
+  );
+  const resetOtpRefs = useRef<Array<HTMLInputElement | null>>([]);
   const [otpDigits, setOtpDigits] = useState<string[]>(() =>
     Array(OTP_LENGTH).fill(''),
   );
@@ -110,6 +119,7 @@ export function AuthPage() {
     }
     if (queryCode) {
       setResetCode(queryCode);
+      setResetOtpDigits(codeToDigits(queryCode));
     }
   }, [location.search]);
 
@@ -409,6 +419,65 @@ export function AuthPage() {
     }
   }
 
+  function handleResetOtpChange(index: number, rawValue: string) {
+    const digits = rawValue.replace(/\D/g, '');
+    if (!digits) {
+      const next = [...resetOtpDigits];
+      next[index] = '';
+      setResetOtpDigits(next);
+      setResetCode(next.join(''));
+      return;
+    }
+
+    const next = [...resetOtpDigits];
+    if (digits.length > 1) {
+      digits
+        .slice(0, OTP_LENGTH - index)
+        .split('')
+        .forEach((digit, offset) => {
+          next[index + offset] = digit;
+        });
+      setResetOtpDigits(next);
+      setResetCode(next.join(''));
+      const focusIdx = Math.min(index + digits.length, OTP_LENGTH - 1);
+      resetOtpRefs.current[focusIdx]?.focus();
+      return;
+    }
+
+    next[index] = digits;
+    setResetOtpDigits(next);
+    setResetCode(next.join(''));
+    if (index < OTP_LENGTH - 1) {
+      resetOtpRefs.current[index + 1]?.focus();
+    }
+  }
+
+  function handleResetOtpKeyDown(
+    index: number,
+    e: KeyboardEvent<HTMLInputElement>,
+  ) {
+    if (e.key === 'Backspace' && !resetOtpDigits[index] && index > 0) {
+      resetOtpRefs.current[index - 1]?.focus();
+    } else if (e.key === 'ArrowLeft' && index > 0) {
+      resetOtpRefs.current[index - 1]?.focus();
+    } else if (e.key === 'ArrowRight' && index < OTP_LENGTH - 1) {
+      resetOtpRefs.current[index + 1]?.focus();
+    }
+  }
+
+  function handleResetOtpPaste(e: ClipboardEvent<HTMLInputElement>) {
+    e.preventDefault();
+    const pasted = e.clipboardData
+      .getData('text')
+      .replace(/\D/g, '')
+      .slice(0, OTP_LENGTH);
+    if (!pasted) return;
+    const next = codeToDigits(pasted);
+    setResetOtpDigits(next);
+    setResetCode(pasted);
+    resetOtpRefs.current[Math.min(pasted.length, OTP_LENGTH) - 1]?.focus();
+  }
+
   async function handleResendOtp() {
     if (isResendingOtp) return;
 
@@ -446,12 +515,32 @@ export function AuthPage() {
     setIsSubmitting(true);
     try {
       await forgotPassword({ email: email.trim() });
-      setScreen('check-email');
+      setResetCode('');
+      setResetOtpDigits(Array(OTP_LENGTH).fill(''));
+      setStatusNotice(
+        `We sent a 6-digit verification code to ${email.trim()}.`,
+      );
+      setScreen('verify-reset-code');
+      requestAnimationFrame(() => resetOtpRefs.current[0]?.focus());
     } catch (err) {
       handleAuthError(err);
     } finally {
       setIsSubmitting(false);
     }
+  }
+
+  async function handleVerifyResetCode(e: FormEvent) {
+    e.preventDefault();
+    const normalizedCode = (resetOtpDigits.join('') || resetCode).trim();
+    setError('');
+    if (normalizedCode.length !== OTP_LENGTH) {
+      setError('Please enter the 6-digit verification code sent to your email.');
+      return;
+    }
+    setResetCode(normalizedCode);
+    setPassword('');
+    setConfirmPassword('');
+    switchScreen('reset', '/reset-password');
   }
 
   async function handleResendResetCode() {
@@ -481,13 +570,15 @@ export function AuthPage() {
     if (isSubmitting) return;
 
     setError('');
+    const normalizedCode = (resetOtpDigits.join('') || resetCode).trim();
 
     if (!email.trim()) {
       setError('Please enter your email address.');
       return;
     }
-    if (!resetCode.trim()) {
-      setError('Please enter the password reset code sent to your email.');
+    if (normalizedCode.length !== OTP_LENGTH) {
+      setError('Please verify your 6-digit reset code first.');
+      setScreen('verify-reset-code');
       return;
     }
     if (password.length < 12) {
@@ -503,13 +594,14 @@ export function AuthPage() {
     try {
       await resetAccountPassword({
         email: email.trim(),
-        code: resetCode.trim(),
+        code: normalizedCode,
         new_password: password,
       });
 
       setPassword('');
       setConfirmPassword('');
       setResetCode('');
+      setResetOtpDigits(Array(OTP_LENGTH).fill(''));
       switchScreen('signin', '/login');
       setStatusNotice('Password reset successful. Please log in again.');
     } catch (err) {
@@ -521,18 +613,21 @@ export function AuthPage() {
 
   const isSignUpScreen =
     activeScreen === 'signup' || activeScreen === 'verify-email';
-  const isCheckEmailScreen = activeScreen === 'check-email';
 
   return (
-    <div className="min-h-screen overflow-x-hidden bg-[#F4F8F7] text-[#0F172A]">
-      {/* Top Navbar */}
-      <header className="border-b border-slate-200/70 bg-white">
-        <div className="mx-auto flex max-w-6xl items-center justify-between px-4 py-3.5 sm:px-6">
+    <div className="min-h-screen bg-[#F4F8F7] text-[#0F172A]">
+      {/* Fixed Top Navbar */}
+      <header
+        style={{ position: 'fixed', top: 0, left: 0, right: 0, zIndex: 50 }}
+        className="h-16 w-full border-b border-slate-200/70 bg-white/95 backdrop-blur"
+      >
+        <div className="mx-auto flex h-full max-w-6xl items-center justify-between px-4 sm:px-6">
           <BrandLogo to="/" />
 
           {activeScreen === 'verify-email' ||
-          isCheckEmailScreen ||
-          activeScreen === 'forgot' ? (
+          activeScreen === 'forgot' ||
+          activeScreen === 'verify-reset-code' ||
+          activeScreen === 'reset' ? (
             <button
               type="button"
               onClick={() => switchScreen('signin', '/login')}
@@ -554,7 +649,7 @@ export function AuthPage() {
       </header>
 
       {/* Main Centered Split Layout */}
-      <main className="mx-auto flex min-h-[calc(100vh-57px)] max-w-5xl items-center justify-center px-4 py-8 sm:px-6 sm:py-10">
+      <main className="mx-auto flex min-h-screen max-w-5xl items-center justify-center overflow-x-clip px-4 pt-24 pb-8 sm:px-6 sm:pb-10">
         <div className="grid w-full grid-cols-1 items-center gap-8 lg:grid-cols-12">
           {/* Left Photo Card */}
           <div className="hidden lg:col-span-6 lg:block">
@@ -1025,7 +1120,7 @@ export function AuthPage() {
                 <h1 className="text-xl font-bold text-[#0F172A]">Reset your password</h1>
                 <p className="mt-1.5 text-xs leading-relaxed text-slate-500">
                   Enter the email address associated with your VettedSprint account and
-                  we&apos;ll send you a password reset code.
+                  we&apos;ll send you a 6-digit password reset code.
                 </p>
 
                 {error && (
@@ -1065,61 +1160,99 @@ export function AuthPage() {
                     disabled={isSubmitting}
                     className="w-full rounded-[6px] bg-[#0B7B71] py-2.5 text-xs font-semibold text-white transition-colors hover:bg-[#09645C] disabled:opacity-60"
                   >
-                    {isSubmitting ? 'Sending code...' : 'Send reset code'}
+                    {isSubmitting ? 'Sending code...' : 'Send 6-digit reset code'}
                   </button>
                 </form>
               </div>
             )}
 
-            {/* SCREEN 4: CHECK YOUR EMAIL */}
-            {activeScreen === 'check-email' && (
-              <div className="rounded-2xl border border-slate-200/80 bg-white px-6 py-10 text-center shadow-xs sm:p-10">
-                <h1 className="text-xl font-bold text-[#0F172A]">Check your email</h1>
-                <p className="mx-auto mt-2 max-w-xs text-xs leading-relaxed text-slate-500">
-                  Check your inbox—if eligible, we sent a password reset code to{' '}
-                  <span className="font-medium text-slate-700">{email}</span>
+            {/* SCREEN 4: 6-DIGIT RESET VERIFICATION ONLY */}
+            {activeScreen === 'verify-reset-code' && (
+              <form
+                onSubmit={handleVerifyResetCode}
+                className="rounded-2xl border border-slate-200/80 bg-white px-6 py-10 text-center shadow-xs sm:px-10"
+              >
+                <h1 className="text-lg font-bold text-[#0F172A]">
+                  Verify reset code
+                </h1>
+                <p className="mx-auto mt-1.5 max-w-[280px] text-xs leading-relaxed text-slate-500">
+                  {statusNotice ||
+                    'Enter the 6-digit verification code sent to'}{' '}
+                  {email && (
+                    <span className="font-medium text-slate-700">{email}</span>
+                  )}
                 </p>
 
                 {error && (
-                  <div className="mt-4 rounded-lg border border-red-300 bg-red-50 px-3.5 py-2 text-xs text-red-700">
-                    {error}
+                  <div className="mt-4 flex items-center justify-center gap-1.5 rounded-lg border border-red-300 bg-red-50 px-3 py-2 text-xs text-red-700">
+                    <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+                    <span>{error}</span>
                   </div>
                 )}
 
-                <div className="mt-6">
-                  <button
-                    type="button"
-                    onClick={() => switchScreen('reset', '/reset-password')}
-                    className="rounded-[6px] bg-[#0B7B71] px-6 py-2.5 text-xs font-semibold text-white transition-colors hover:bg-[#09645C]"
-                  >
-                    Enter reset code
-                  </button>
+                {resentNotice && email && (
+                  <p className="mt-3 text-[11px] font-medium text-[#0B7B71]">
+                    A new 6-digit reset code has been sent to {email}.
+                  </p>
+                )}
+
+                <div
+                  className="mt-7 flex items-center justify-center gap-2"
+                  onPaste={handleResetOtpPaste}
+                >
+                  {resetOtpDigits.map((digit, index) => (
+                    <input
+                      key={index}
+                      ref={(el) => {
+                        resetOtpRefs.current[index] = el;
+                      }}
+                      type="text"
+                      inputMode="numeric"
+                      maxLength={1}
+                      aria-label={`Reset verification digit ${index + 1}`}
+                      value={digit}
+                      onChange={(e) =>
+                        handleResetOtpChange(index, e.target.value)
+                      }
+                      onKeyDown={(e) => handleResetOtpKeyDown(index, e)}
+                      className="h-10 w-9 rounded-md border border-slate-200 bg-[#EDF2EF] text-center text-sm font-semibold text-[#0F172A] transition-colors focus:border-[#0B7B71] focus:bg-white focus:outline-none"
+                    />
+                  ))}
                 </div>
 
-                <p className="mt-5 text-xs text-slate-600">
+                <button
+                  type="submit"
+                  disabled={resetOtpDigits.join('').length !== OTP_LENGTH}
+                  className="mt-6 w-full rounded-[6px] bg-[#0B7B71] py-2.5 text-xs font-semibold text-white transition-colors hover:bg-[#09645C] disabled:opacity-50"
+                >
+                  Continue to set password
+                </button>
+
+                <p className="mt-5 text-xs text-slate-500">
                   Didn&apos;t get it?{' '}
                   <button
                     type="button"
                     disabled={isResendingReset}
                     onClick={handleResendResetCode}
-                    className="font-bold text-[#0F172A] hover:text-[#0B7B71] disabled:opacity-60"
+                    className="font-semibold text-[#0F172A] hover:underline disabled:opacity-60"
                   >
                     {isResendingReset ? 'Resending...' : 'Resend code'}
                   </button>
                 </p>
-
-                {resentNotice && (
-                  <p className="mt-2 text-[11px] font-medium text-[#0B7B71]">
-                    If eligible, a fresh password reset code has been sent to your inbox.
-                  </p>
-                )}
-              </div>
+              </form>
             )}
 
-            {/* SCREEN 5: SET A NEW PASSWORD */}
+            {/* SCREEN 5: SET A NEW PASSWORD ONLY */}
             {activeScreen === 'reset' && (
               <div className="rounded-2xl border border-slate-200/80 bg-white p-6 shadow-xs sm:p-10">
                 <h1 className="text-xl font-bold text-[#0F172A]">Set a new password</h1>
+                <p className="mt-1 text-xs text-slate-500">
+                  Create a strong password for{' '}
+                  <span className="font-medium text-slate-700">
+                    {email || 'your account'}
+                  </span>
+                  .
+                </p>
 
                 {error && (
                   <div className="mt-4 rounded-lg border border-red-300 bg-red-50 px-3.5 py-2 text-xs text-red-700">
@@ -1132,46 +1265,6 @@ export function AuthPage() {
                   autoComplete="off"
                   className="mt-5 space-y-4"
                 >
-                  <div>
-                    <label
-                      htmlFor="reset-confirm-email"
-                      className="block text-xs font-semibold text-[#0F172A]"
-                    >
-                      Email address
-                    </label>
-                    <div className="relative mt-1.5">
-                      <Mail className="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-slate-400" />
-                      <input
-                        id="reset-confirm-email"
-                        type="email"
-                        autoComplete="off"
-                        placeholder="johndoe@gmail.com"
-                        value={email}
-                        onChange={(e) => setEmail(e.target.value)}
-                        className="w-full rounded-[6px] border border-slate-200 bg-[#F1F3F5] py-2.5 pr-3.5 pl-9 text-xs text-[#0F172A] placeholder:text-slate-400 focus:border-[#0B7B71] focus:bg-white focus:outline-none"
-                      />
-                    </div>
-                  </div>
-
-                  <div>
-                    <label
-                      htmlFor="reset-code-input"
-                      className="block text-xs font-semibold text-[#0F172A]"
-                    >
-                      Reset code
-                    </label>
-                    <input
-                      id="reset-code-input"
-                      type="text"
-                      inputMode="numeric"
-                      autoComplete="off"
-                      placeholder="Enter reset code"
-                      value={resetCode}
-                      onChange={(e) => setResetCode(e.target.value)}
-                      className="mt-1.5 w-full rounded-[6px] border border-slate-200 bg-[#F1F3F5] px-3.5 py-2.5 text-xs text-[#0F172A] placeholder:text-slate-400 focus:border-[#0B7B71] focus:bg-white focus:outline-none"
-                    />
-                  </div>
-
                   <div>
                     <label
                       htmlFor="new-password"
@@ -1252,6 +1345,18 @@ export function AuthPage() {
                     className="w-full rounded-[6px] bg-[#0B7B71] py-2.5 text-xs font-semibold text-white transition-colors hover:bg-[#09645C] disabled:opacity-60"
                   >
                     {isSubmitting ? 'Updating password...' : 'Update password'}
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setError('');
+                      setScreen('verify-reset-code');
+                      requestAnimationFrame(() => resetOtpRefs.current[0]?.focus());
+                    }}
+                    className="w-full py-1 text-[11px] font-medium text-slate-600 hover:text-[#0F172A]"
+                  >
+                    Change verification code
                   </button>
                 </form>
               </div>
