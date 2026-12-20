@@ -121,14 +121,18 @@ export function LandingPage() {
     };
   }, [mobileMenuOpen]);
 
+  const closeDrawer = () => setMobileMenuOpen(false);
+
   return (
     <div className="min-h-screen overflow-x-hidden bg-[#F3F6F4] font-sans text-slate-900">
       {/* Fixed Top Navbar */}
       <header className="fixed inset-x-0 top-0 z-40 h-16 border-b border-slate-200/80 bg-white/95 backdrop-blur">
-        <div className="mx-auto flex h-full max-w-6xl items-center justify-between gap-4 px-4 sm:px-6">
-          <BrandLogo to="/" />
+        <div className="mx-auto flex h-full max-w-6xl items-center justify-between gap-3 px-4 sm:px-6">
+          <div className="min-w-0 shrink">
+            <BrandLogo to="/" />
+          </div>
 
-          <nav className="hidden items-center gap-7 text-xs font-medium text-slate-600 md:flex">
+          <nav className="hidden items-center gap-7 text-sm font-medium text-slate-600 lg:flex">
             <a href="#how-it-works" className="hover:text-slate-900">
               How sprints work
             </a>
@@ -140,30 +144,30 @@ export function LandingPage() {
             </Link>
           </nav>
 
-          <div className="hidden items-center gap-2.5 md:flex">
+          <div className="hidden items-center gap-2.5 lg:flex">
             <Link
               to="/login"
-              className="rounded-md border border-slate-200 bg-white px-3.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+              className="rounded-md border border-slate-200 bg-white px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50"
             >
               Sign in
             </Link>
             <Link
               to="/signup"
-              className="inline-flex items-center gap-1.5 rounded-md bg-[#0B7B71] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[#09645C]"
+              className="inline-flex items-center gap-1.5 rounded-md bg-[#0B7B71] px-4 py-2 text-sm font-semibold text-white hover:bg-[#09645C]"
             >
-              <Timer className="h-3.5 w-3.5" />
+              <Timer className="h-4 w-4" />
               <span>Start a sprint</span>
             </Link>
           </div>
 
-          {/* Mobile-only Hamburger Trigger */}
+          {/* Mobile & Tablet Hamburger Trigger */}
           <button
             type="button"
             onClick={() => setMobileMenuOpen((prev) => !prev)}
             aria-label={mobileMenuOpen ? 'Close navigation menu' : 'Open navigation menu'}
             aria-expanded={mobileMenuOpen}
             aria-controls="candidate-mobile-drawer"
-            className="inline-flex h-10 w-10 items-center justify-center rounded-md border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 md:hidden"
+            className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-md border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 lg:hidden"
           >
             {mobileMenuOpen ? (
               <X className="h-5 w-5" />
@@ -174,52 +178,62 @@ export function LandingPage() {
         </div>
       </header>
 
-      {/* Mobile-only Right-Aligned Hamburger Drawer */}
+      {/* Mobile & Tablet Right-Aligned Hamburger Drawer */}
       {mobileMenuOpen && (
-        <div className="fixed inset-0 z-50 flex justify-end md:hidden">
-          <button
-            type="button"
-            aria-label="Close navigation backdrop"
-            onClick={() => setMobileMenuOpen(false)}
-            className="fixed inset-0 bg-slate-950/40"
+        <div
+          className="fixed inset-0 z-50 flex justify-end lg:hidden"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Mobile navigation"
+        >
+          <div
+            onClick={closeDrawer}
+            aria-hidden="true"
+            className="fixed inset-0 z-0 bg-slate-950/40"
           />
 
           <nav
             id="candidate-mobile-drawer"
             aria-label="Mobile candidate navigation"
+            onClick={(e) => e.stopPropagation()}
             className="relative z-10 flex h-full w-80 max-w-[88vw] flex-col justify-between border-l border-slate-200 bg-white p-6 shadow-2xl"
           >
             <div>
-              <div className="flex items-center justify-between border-b border-slate-100 pb-4">
-                <BrandLogo to="/" />
+              <div className="flex items-center justify-between gap-3 border-b border-slate-100 pb-4">
+                <div className="min-w-0 shrink origin-left scale-125 [&_span]:text-lg">
+                  <BrandLogo to="/" />
+                </div>
                 <button
                   type="button"
                   aria-label="Close navigation menu"
-                  onClick={() => setMobileMenuOpen(false)}
-                  className="inline-flex h-9 w-9 items-center justify-center rounded-md text-slate-600 hover:bg-slate-100"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    closeDrawer();
+                  }}
+                  className="relative z-20 inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-md border border-slate-200 bg-white text-slate-700 hover:bg-slate-100"
                 >
-                  <X className="h-4 w-4" />
+                  <X className="h-5 w-5" />
                 </button>
               </div>
 
-              <div className="mt-6 flex flex-col space-y-2 text-sm font-medium text-slate-700">
+              <div className="mt-6 flex flex-col space-y-2 text-base font-medium text-slate-700">
                 <a
                   href="#how-it-works"
-                  onClick={() => setMobileMenuOpen(false)}
+                  onClick={closeDrawer}
                   className="rounded-md px-3 py-2.5 hover:bg-slate-50 hover:text-slate-900"
                 >
                   How sprints work
                 </a>
                 <a
                   href="#reviews"
-                  onClick={() => setMobileMenuOpen(false)}
+                  onClick={closeDrawer}
                   className="rounded-md px-3 py-2.5 hover:bg-slate-50 hover:text-slate-900"
                 >
                   Reviews
                 </a>
                 <Link
                   to="/employers"
-                  onClick={() => setMobileMenuOpen(false)}
+                  onClick={closeDrawer}
                   className="rounded-md px-3 py-2.5 hover:bg-slate-50 hover:text-slate-900"
                 >
                   For Employers
@@ -230,17 +244,17 @@ export function LandingPage() {
             <div className="space-y-2.5 border-t border-slate-100 pt-5">
               <Link
                 to="/login"
-                onClick={() => setMobileMenuOpen(false)}
-                className="flex w-full items-center justify-center rounded-md border border-slate-200 bg-white px-4 py-2.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                onClick={closeDrawer}
+                className="flex w-full items-center justify-center rounded-md border border-slate-200 bg-white px-4 py-2.5 text-sm font-semibold text-slate-700 hover:bg-slate-50"
               >
                 Sign in
               </Link>
               <Link
                 to="/signup"
-                onClick={() => setMobileMenuOpen(false)}
-                className="flex w-full items-center justify-center gap-1.5 rounded-md bg-[#0B7B71] px-4 py-2.5 text-xs font-semibold text-white hover:bg-[#09645C]"
+                onClick={closeDrawer}
+                className="flex w-full items-center justify-center gap-1.5 rounded-md bg-[#0B7B71] px-4 py-2.5 text-sm font-semibold text-white hover:bg-[#09645C]"
               >
-                <Timer className="h-3.5 w-3.5" />
+                <Timer className="h-4 w-4" />
                 <span>Start a sprint</span>
               </Link>
             </div>
@@ -254,7 +268,7 @@ export function LandingPage() {
           <h1 className="text-3xl font-extrabold tracking-tight text-[#0F172A] sm:text-4xl lg:text-[42px] lg:leading-[1.12]">
             Prove your craft in 3–7 days, not a two-page CV.
           </h1>
-          <p className="mt-4 max-w-md text-xs leading-relaxed text-slate-600 sm:text-sm">
+          <p className="mt-4 max-w-md text-sm leading-relaxed text-slate-600 sm:text-base">
             Complete short, real-world work simulations built for emerging-market
             professionals. Earn verified skill scores and apply directly to
             remote-first global employers.
@@ -263,31 +277,31 @@ export function LandingPage() {
           <div className="mt-6 flex flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-center">
             <Link
               to="/signup"
-              className="inline-flex w-full items-center justify-center gap-2 rounded-md bg-[#0B7B71] px-5 py-2.5 text-xs font-semibold text-white hover:bg-[#09645C] sm:w-auto"
+              className="inline-flex w-full items-center justify-center gap-2 rounded-md bg-[#0B7B71] px-5 py-2.5 text-sm font-semibold text-white hover:bg-[#09645C] sm:w-auto"
             >
-              <Timer className="h-3.5 w-3.5" />
+              <Timer className="h-4 w-4" />
               <span>Start a Sprint</span>
             </Link>
             <Link
               to="/login"
-              className="inline-flex w-full items-center justify-center rounded-md border border-slate-300 bg-white px-5 py-2.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 sm:w-auto"
+              className="inline-flex w-full items-center justify-center rounded-md border border-slate-300 bg-white px-5 py-2.5 text-sm font-semibold text-slate-700 hover:bg-slate-50 sm:w-auto"
             >
               Browse open roles
             </Link>
           </div>
 
-          <div className="mt-8 grid max-w-md grid-cols-3 gap-3 border-t border-slate-200/80 pt-5 text-xs sm:gap-4">
+          <div className="mt-8 grid max-w-md grid-cols-3 gap-3 border-t border-slate-200/80 pt-5 text-sm sm:gap-4">
             <div>
               <p className="font-bold text-[#0B7B71]">3–7 days</p>
-              <p className="mt-0.5 text-[11px] text-slate-500">Sprint window</p>
+              <p className="mt-0.5 text-xs text-slate-500">Sprint window</p>
             </div>
             <div>
               <p className="font-bold text-[#0B7B71]">AI + Rubric</p>
-              <p className="mt-0.5 text-[11px] text-slate-500">Rubric scoring</p>
+              <p className="mt-0.5 text-xs text-slate-500">Rubric scoring</p>
             </div>
             <div>
               <p className="font-bold text-[#0B7B71]">Remote-first</p>
-              <p className="mt-0.5 text-[11px] text-slate-500">Global teams</p>
+              <p className="mt-0.5 text-xs text-slate-500">Global teams</p>
             </div>
           </div>
         </div>
@@ -314,7 +328,7 @@ export function LandingPage() {
             <h2 className="text-2xl font-bold text-slate-900">
               From zero prior experience to verified proof.
             </h2>
-            <p className="mt-2 text-xs leading-relaxed text-slate-600">
+            <p className="mt-2 text-sm leading-relaxed text-slate-600">
               You do not need a famous university or years of formal titles to prove you
               can do the work. Follow three focused steps to build a portable dossier.
             </p>
@@ -331,10 +345,10 @@ export function LandingPage() {
                   <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-[#0B7B71]/10 text-[#0B7B71]">
                     <Icon className="h-4 w-4" />
                   </span>
-                  <h3 className="mt-4 text-sm font-bold text-slate-900">
+                  <h3 className="mt-4 text-base font-bold text-slate-900">
                     {step.number} {step.title}
                   </h3>
-                  <p className="mt-1.5 text-xs leading-relaxed text-slate-600">
+                  <p className="mt-1.5 text-sm leading-relaxed text-slate-600">
                     {step.description}
                   </p>
                 </div>
@@ -349,7 +363,7 @@ export function LandingPage() {
         <div className="mx-auto max-w-6xl px-4 sm:px-6">
           <div className="text-center">
             <h2 className="text-2xl font-bold text-slate-900">High-demand tracks</h2>
-            <p className="mx-auto mt-1.5 max-w-md text-xs text-slate-500">
+            <p className="mx-auto mt-1.5 max-w-md text-sm text-slate-500">
               Each track reflects real workplace deliverables requested by startups and
               global hiring teams.
             </p>
@@ -367,14 +381,14 @@ export function LandingPage() {
                   className="h-32 w-full object-cover"
                 />
                 <div className="p-4">
-                  <span className="text-[11px] font-semibold text-[#0B7B71]">
+                  <span className="text-xs font-semibold text-[#0B7B71]">
                     {track.duration}
                   </span>
-                  <h3 className="mt-1 text-sm font-bold text-slate-900">{track.title}</h3>
-                  <p className="mt-1.5 text-xs leading-relaxed text-slate-600">
+                  <h3 className="mt-1 text-base font-bold text-slate-900">{track.title}</h3>
+                  <p className="mt-1.5 text-sm leading-relaxed text-slate-600">
                     {track.description}
                   </p>
-                  <p className="mt-4 text-[11px] text-slate-400">{track.teamsCount}</p>
+                  <p className="mt-4 text-xs text-slate-400">{track.teamsCount}</p>
                 </div>
               </div>
             ))}
@@ -383,7 +397,7 @@ export function LandingPage() {
           <div className="mt-8 text-center">
             <Link
               to="/signup"
-              className="inline-flex w-full items-center justify-center rounded-md bg-[#0B7B71] px-5 py-2.5 text-xs font-semibold text-white hover:bg-[#09645C] sm:w-auto"
+              className="inline-flex w-full items-center justify-center rounded-md bg-[#0B7B71] px-5 py-2.5 text-sm font-semibold text-white hover:bg-[#09645C] sm:w-auto"
             >
               View all open roles
             </Link>
@@ -401,7 +415,7 @@ export function LandingPage() {
             <h2 className="text-2xl font-bold text-slate-900">
               Stories from vetted candidates
             </h2>
-            <p className="mt-1.5 text-xs text-slate-500">
+            <p className="mt-1.5 text-sm text-slate-500">
               How graduates and early-career builders turned 3–7 day sprints into global
               interviews and offers.
             </p>
@@ -413,14 +427,14 @@ export function LandingPage() {
                 key={story.name}
                 className="flex flex-col justify-between rounded-xl border border-slate-200/80 bg-white p-6"
               >
-                <p className="text-xs leading-relaxed text-slate-600">{story.quote}</p>
+                <p className="text-sm leading-relaxed text-slate-600">{story.quote}</p>
                 <div className="mt-5 flex items-center justify-between border-t border-slate-100 pt-4">
                   <div>
-                    <p className="text-xs font-bold text-slate-900">{story.name}</p>
-                    <p className="text-[11px] text-slate-500">{story.role}</p>
+                    <p className="text-sm font-bold text-slate-900">{story.name}</p>
+                    <p className="text-xs text-slate-500">{story.role}</p>
                   </div>
                   <span
-                    className={`rounded-full px-2.5 py-0.5 text-[11px] font-semibold ${story.badgeClass}`}
+                    className={`rounded-full px-2.5 py-0.5 text-xs font-semibold ${story.badgeClass}`}
                   >
                     {story.score}
                   </span>
@@ -436,27 +450,29 @@ export function LandingPage() {
         <div className="mx-auto flex max-w-6xl flex-col items-start justify-between gap-6 px-4 sm:px-6 md:flex-row md:items-center">
           <div>
             <h2 className="text-xl font-bold">Ready to show what you can ship?</h2>
-            <p className="mt-1 text-xs text-teal-100">
+            <p className="mt-1 text-sm text-teal-100">
               Create your free candidate account and start your first 3–7 day
               micro-sprint today.
             </p>
           </div>
           <Link
             to="/signup"
-            className="inline-flex w-full items-center justify-center gap-2 rounded-full bg-white px-5 py-2.5 text-xs font-semibold text-[#0B7B71] hover:bg-teal-50 sm:w-auto"
+            className="inline-flex w-full items-center justify-center gap-2 rounded-full bg-white px-5 py-2.5 text-sm font-semibold text-[#0B7B71] hover:bg-teal-50 sm:w-auto"
           >
-            <UserPlus className="h-3.5 w-3.5" />
+            <UserPlus className="h-4 w-4" />
             <span>Create candidate account</span>
           </Link>
         </div>
       </section>
 
       {/* Footer */}
-      <footer className="bg-white pt-12 pb-8 text-xs text-slate-500">
+      <footer className="bg-white pt-12 pb-8 text-sm text-slate-500">
         <div className="mx-auto grid max-w-6xl grid-cols-1 gap-8 px-4 sm:grid-cols-2 sm:px-6 lg:grid-cols-4">
           <div>
-            <BrandLogo to="/" />
-            <p className="mt-3 max-w-xs text-[11px] leading-relaxed text-slate-500">
+            <div className="min-w-0 shrink">
+              <BrandLogo to="/" />
+            </div>
+            <p className="mt-3 max-w-xs text-xs leading-relaxed text-slate-500">
               Connecting emerging-market talent with global teams through verifiable work
               simulations.
             </p>
@@ -464,7 +480,7 @@ export function LandingPage() {
 
           <div>
             <h3 className="font-bold text-slate-900">Candidates</h3>
-            <ul className="mt-3 space-y-2 text-[11px]">
+            <ul className="mt-3 space-y-2 text-xs">
               <li>
                 <Link to="/signup" className="hover:text-slate-900">
                   Micro-sprint catalog
@@ -485,7 +501,7 @@ export function LandingPage() {
 
           <div>
             <h3 className="font-bold text-slate-900">Employers</h3>
-            <ul className="mt-3 space-y-2 text-[11px]">
+            <ul className="mt-3 space-y-2 text-xs">
               <li>
                 <Link to="/employers" className="hover:text-slate-900">
                   VettedSprint for employers
@@ -506,7 +522,7 @@ export function LandingPage() {
 
           <div>
             <h3 className="font-bold text-slate-900">Account</h3>
-            <ul className="mt-3 space-y-2 text-[11px]">
+            <ul className="mt-3 space-y-2 text-xs">
               <li>
                 <Link to="/login" className="hover:text-slate-900">
                   Sign in
@@ -526,7 +542,7 @@ export function LandingPage() {
           </div>
         </div>
 
-        <div className="mx-auto mt-10 max-w-6xl border-t border-slate-200 px-4 pt-6 text-center text-[11px] text-[#1F53C4] sm:px-6">
+        <div className="mx-auto mt-10 max-w-6xl border-t border-slate-200 px-4 pt-6 text-center text-xs text-[#1F53C4] sm:px-6">
           © 2026 VettedSprint. All Rights Reserved.
         </div>
       </footer>
