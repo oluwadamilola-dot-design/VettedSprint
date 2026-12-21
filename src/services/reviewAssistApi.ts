@@ -30,13 +30,26 @@ export interface ReviewHelperResponse {
   suggestions: Record<string, NormalizedCriterionSuggestion>;
 }
 
+const API_BASE = (import.meta.env.VITE_API_BASE_URL ?? '').replace(/\/+$/, '');
 const MAX_EXCERPT_CHARS = 12000;
+
+function resolveAuthToken(explicit?: string): string | null {
+  if (explicit?.trim()) return explicit.trim();
+  if (typeof window === 'undefined') return null;
+  return (
+    localStorage.getItem('vettedsprint_admin_token') ||
+    localStorage.getItem('vettedsprint_token') ||
+    null
+  );
+}
 
 function clampScoreLevel(value: unknown): ScoreLevel {
   const num = Number(value);
-  if (num <= 1) return 1;
-  if (num === 2) return 2;
-  if (num === 3) return 3;
+  if (!Number.isFinite(num)) return 3;
+  const rounded = Math.round(num);
+  if (rounded <= 1) return 1;
+  if (rounded === 2) return 2;
+  if (rounded === 3) return 3;
   return 4;
 }
 
@@ -124,7 +137,6 @@ function parseReviewHelperResponse(
     }
   }
 
-  // Ensure every requested criterion has a fallback if omitted by the API
   for (const crit of fallbackCriteria) {
     if (!suggestions[crit.id]) {
       suggestions[crit.id] = {
@@ -147,7 +159,11 @@ export async function fetchReviewHelperSuggestions(
     authToken?: string;
   },
 ): Promise<ReviewHelperResponse> {
-  const endpoint = options?.endpoint ?? '/api/v1/review-helper';
+  const rawEndpoint = options?.endpoint ?? '/api/v1/review-helper';
+  const endpoint = /^https?:\/\//i.test(rawEndpoint)
+    ? rawEndpoint
+    : `${API_BASE}${rawEndpoint}`;
+
   const clampedExcerpt = payload.content_excerpt
     ? payload.content_excerpt.slice(0, MAX_EXCERPT_CHARS)
     : undefined;
@@ -155,8 +171,9 @@ export async function fetchReviewHelperSuggestions(
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
   };
-  if (options?.authToken) {
-    headers.Authorization = `Bearer ${options.authToken}`;
+  const token = resolveAuthToken(options?.authToken);
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
   }
 
   const response = await fetch(endpoint, {
@@ -178,6 +195,17 @@ export async function fetchReviewHelperSuggestions(
     );
   }
 
-  const data = await response.json();
+  const rawText = await response.text().catch(() => '');
+  if (!rawText.trim()) {
+    return parseReviewHelperResponse({}, payload.criteria);
+  }
+
+  let data: unknown;
+  try {
+    data = JSON.parse(rawText);
+  } catch {
+    throw new Error('Review helper returned non-JSON response.');
+  }
+
   return parseReviewHelperResponse(data, payload.criteria);
 }

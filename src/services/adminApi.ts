@@ -44,18 +44,113 @@ export interface AdminCompanyRecord {
   verified: boolean;
 }
 
+interface TaskVersionLike {
+  versionId?: string;
+  status?: string;
+  title?: string;
+}
+
+interface TaskRecordLike {
+  taskId?: string;
+  id?: string;
+  title?: string;
+  companyOrOrg?: string;
+  company_name?: string;
+  activeVersionId?: string | null;
+  versions?: TaskVersionLike[];
+}
+
+type ListPayload<T> =
+  | T[]
+  | {
+      items?: T[];
+      tasks?: T[];
+      jobs?: T[];
+      data?: T[];
+    };
+
+function resolveAdminToken(accessToken?: string): string | null {
+  if (accessToken?.trim()) return accessToken.trim();
+  const fromAuth = getAccessToken() ?? null;
+  if (typeof window === 'undefined') return fromAuth;
+  return (
+    localStorage.getItem('vettedsprint_admin_token') ||
+    fromAuth ||
+    localStorage.getItem('vettedsprint_token') ||
+    null
+  );
+}
+
 function adminHeaders(accessToken?: string): HeadersInit | undefined {
-  const token = accessToken || getAccessToken();
+  const token = resolveAdminToken(accessToken);
   return token ? { Authorization: `Bearer ${token}` } : undefined;
 }
 
-function withQuery(path: string, params: Record<string, string | undefined>): string {
+function withQuery(
+  path: string,
+  params: Record<string, string | undefined>,
+): string {
   const search = new URLSearchParams();
   Object.entries(params).forEach(([key, value]) => {
     if (value) search.set(key, value);
   });
   const qs = search.toString();
   return qs ? `${path}?${qs}` : path;
+}
+
+function extractStatusCode(err: unknown): number | undefined {
+  if (!err || typeof err !== 'object') return undefined;
+  const record = err as {
+    status?: number;
+    statusCode?: number;
+    response?: { status?: number };
+    message?: string;
+  };
+  if (typeof record.status === 'number') return record.status;
+  if (typeof record.statusCode === 'number') return record.statusCode;
+  if (typeof record.response?.status === 'number') return record.response.status;
+  const match = record.message?.match(/\b(401|403|404)\b/);
+  return match ? Number(match[1]) : undefined;
+}
+
+function unwrapItems<T>(payload: ListPayload<T> | null | undefined): T[] {
+  if (!payload) return [];
+  if (Array.isArray(payload)) return payload;
+  if (Array.isArray(payload.items)) return payload.items;
+  if (Array.isArray(payload.tasks)) return payload.tasks;
+  if (Array.isArray(payload.jobs)) return payload.jobs;
+  if (Array.isArray(payload.data)) return payload.data;
+  return [];
+}
+
+function mapTaskToAdminJob(task: TaskRecordLike): AdminJobRecord {
+  const taskId = String(task.taskId ?? task.id ?? '').trim();
+  const versions = Array.isArray(task.versions) ? task.versions : [];
+  const activeVersion =
+    versions.find((v) => v.versionId && v.versionId === task.activeVersionId) ??
+    versions.find((v) => v.status === 'published') ??
+    versions[0];
+
+  const isPublished = Boolean(
+    task.activeVersionId || versions.some((v) => v.status === 'published'),
+  );
+
+  const companyName =
+    task.companyOrOrg?.trim() ||
+    task.company_name?.trim() ||
+    'Employer Workspace';
+
+  return {
+    id: taskId,
+    employer_id: companyName.toLowerCase().replace(/\s+/g, '-') || 'employer',
+    company_name: companyName,
+    title:
+      activeVersion?.title?.trim() ||
+      task.title?.trim() ||
+      'Untitled Sprint Role',
+    sprint_attached: versions.length > 0 || isPublished,
+    moderation_status: isPublished ? 'approved' : 'pending',
+  };
 }
 
 export function fetchAdminOverview(accessToken?: string) {
@@ -66,11 +161,23 @@ export function fetchAdminOverview(accessToken?: string) {
 }
 
 // Candidate workspace + dossier -> Admin scoring
-export function fetchAdminSubmissions(status?: string, accessToken?: string) {
-  return apiRequest<{ items: AdminSubmissionRecord[] }>(
-    withQuery(`${ADMIN_BASE}/submissions`, { status }),
-    { method: 'GET', headers: adminHeaders(accessToken) },
-  );
+export async function fetchAdminSubmissions(
+  status?: string,
+  accessToken?: string,
+): Promise<{ items: AdminSubmissionRecord[] }> {
+  try {
+    const payload = await apiRequest<ListPayload<AdminSubmissionRecord>>(
+      withQuery(`${ADMIN_BASE}/submissions`, { status }),
+      { method: 'GET', headers: adminHeaders(accessToken) },
+    );
+    return { items: unwrapItems(payload) };
+  } catch (err) {
+    const code = extractStatusCode(err);
+    if (code === 404 || code === 401 || code === 403) {
+      return { items: [] };
+    }
+    throw err;
+  }
 }
 
 export function fetchAdminSubmissionDetail(
@@ -99,11 +206,23 @@ export function publishSubmissionScore(
 }
 
 // Candidate profile -> Admin account & verification audit
-export function fetchAdminCandidates(focusId?: string, accessToken?: string) {
-  return apiRequest<{ items: AuthUser[] }>(
-    withQuery(`${ADMIN_BASE}/candidates`, { focus: focusId }),
-    { method: 'GET', headers: adminHeaders(accessToken) },
-  );
+export async function fetchAdminCandidates(
+  focusId?: string,
+  accessToken?: string,
+): Promise<{ items: AuthUser[] }> {
+  try {
+    const payload = await apiRequest<ListPayload<AuthUser>>(
+      withQuery(`${ADMIN_BASE}/candidates`, { focus: focusId }),
+      { method: 'GET', headers: adminHeaders(accessToken) },
+    );
+    return { items: unwrapItems(payload) };
+  } catch (err) {
+    const code = extractStatusCode(err);
+    if (code === 404 || code === 401 || code === 403) {
+      return { items: [] };
+    }
+    throw err;
+  }
 }
 
 export function updateCandidateVerification(
@@ -121,12 +240,41 @@ export function updateCandidateVerification(
   );
 }
 
-// Employer posted jobs & post job/sprint -> Admin moderation
-export function fetchAdminJobs(status?: string, accessToken?: string) {
-  return apiRequest<{ items: AdminJobRecord[] }>(
-    withQuery(`${ADMIN_BASE}/jobs`, { status }),
-    { method: 'GET', headers: adminHeaders(accessToken) },
-  );
+// Employer posted jobs & post job/sprint -> backed by /api/v1/tasks
+export async function fetchAdminJobs(
+  status?: string,
+  accessToken?: string,
+): Promise<{ items: AdminJobRecord[] }> {
+  try {
+    const payload = await apiRequest<ListPayload<TaskRecordLike>>(
+      '/api/v1/tasks',
+      {
+        method: 'GET',
+        headers: adminHeaders(accessToken),
+      },
+    );
+
+    const mapped = unwrapItems(payload)
+      .map(mapTaskToAdminJob)
+      .filter((item) => Boolean(item.id));
+
+    if (!status || status === 'all') {
+      return { items: mapped };
+    }
+
+    const normalized = status.trim().toLowerCase();
+    return {
+      items: mapped.filter(
+        (item) => item.moderation_status.toLowerCase() === normalized,
+      ),
+    };
+  } catch (err) {
+    const code = extractStatusCode(err);
+    if (code === 404 || code === 401 || code === 403) {
+      return { items: [] };
+    }
+    throw err;
+  }
 }
 
 // Backward-compatible export expected by AdminDashboard.tsx
@@ -163,11 +311,23 @@ export function moderateSprintDraft(
 }
 
 // Shortlisted candidates -> Admin clearance
-export function fetchAdminShortlists(status?: string, accessToken?: string) {
-  return apiRequest<{ items: AdminShortlistRecord[] }>(
-    withQuery(`${ADMIN_BASE}/shortlists`, { status }),
-    { method: 'GET', headers: adminHeaders(accessToken) },
-  );
+export async function fetchAdminShortlists(
+  status?: string,
+  accessToken?: string,
+): Promise<{ items: AdminShortlistRecord[] }> {
+  try {
+    const payload = await apiRequest<ListPayload<AdminShortlistRecord>>(
+      withQuery(`${ADMIN_BASE}/shortlists`, { status }),
+      { method: 'GET', headers: adminHeaders(accessToken) },
+    );
+    return { items: unwrapItems(payload) };
+  } catch (err) {
+    const code = extractStatusCode(err);
+    if (code === 404 || code === 401 || code === 403) {
+      return { items: [] };
+    }
+    throw err;
+  }
 }
 
 export function updateShortlistClearance(
@@ -186,11 +346,23 @@ export function updateShortlistClearance(
 }
 
 // Company profile -> Admin employer verification
-export function fetchAdminCompanies(focusId?: string, accessToken?: string) {
-  return apiRequest<{ items: AdminCompanyRecord[] }>(
-    withQuery(`${ADMIN_BASE}/employers`, { focus: focusId }),
-    { method: 'GET', headers: adminHeaders(accessToken) },
-  );
+export async function fetchAdminCompanies(
+  focusId?: string,
+  accessToken?: string,
+): Promise<{ items: AdminCompanyRecord[] }> {
+  try {
+    const payload = await apiRequest<ListPayload<AdminCompanyRecord>>(
+      withQuery(`${ADMIN_BASE}/employers`, { focus: focusId }),
+      { method: 'GET', headers: adminHeaders(accessToken) },
+    );
+    return { items: unwrapItems(payload) };
+  } catch (err) {
+    const code = extractStatusCode(err);
+    if (code === 404 || code === 401 || code === 403) {
+      return { items: [] };
+    }
+    throw err;
+  }
 }
 
 export function verifyEmployerCompany(

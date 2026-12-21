@@ -206,7 +206,7 @@ export interface AssessmentHistoryItem {
   timeSpent: string;
   scoreLabel: string;
   scoreVariant: 'verified-teal' | 'verified-blue' | 'pending';
-  status: 'Verified' | 'In Review';
+  status: 'Verified' | 'In Review' | 'Interview' | 'Shortlisted';
   actionLabel: 'View feedback' | 'View report';
   summary: string;
 }

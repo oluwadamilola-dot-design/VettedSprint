@@ -1,3 +1,5 @@
+import { syncSprintSubmissionToAdmin } from '../services/candidateAdminSync';
+
 export type UxArtboardStateId = 'empty' | 'uploading' | 'error' | 'verified';
 
 export interface UxArtboardSnapshot {
@@ -189,6 +191,33 @@ function notifySubmissionsUpdated(): void {
   }
 }
 
+function mirrorSubmissionToAdminSnapshot(
+  record: SprintSubmissionRecord,
+): void {
+  if (typeof window === 'undefined') return;
+  try {
+    syncSprintSubmissionToAdmin({
+      submissionId: record.submissionId,
+      sprintId: record.sprintId,
+      jobId: record.sprintId,
+      roleTitle: record.roleTitle,
+      trackLabel: record.trackLabel,
+      submittedAt: record.submittedAt,
+      elapsedSeconds: record.elapsedSeconds,
+      completedDeliverables: record.completedDeliverables,
+      totalDeliverables: record.totalDeliverables,
+      approachExplanation: record.approachExplanation,
+      notes: record.notes,
+      files: (record.files ?? []).map((file) => ({
+        name: file.name,
+        path: file.name,
+      })),
+    });
+  } catch {
+    // ignore admin sync bridge errors
+  }
+}
+
 export function isSubmissionReportPublished(
   record: SprintSubmissionRecord | null | undefined,
 ): boolean {
@@ -229,6 +258,7 @@ export function saveSprintSubmission(
     }
   }
 
+  mirrorSubmissionToAdminSnapshot(normalized);
   notifySubmissionsUpdated();
   return normalized;
 }

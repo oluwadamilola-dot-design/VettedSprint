@@ -16,16 +16,17 @@ import {
   Sparkles,
   Play,
   FileCode2,
-  Layers,
-  Share2,
-  Copy,
-  Ban,
   X,
   Menu,
   RefreshCw,
   ShieldCheck,
 } from 'lucide-react';
 import { BrandLogo } from '../../../components/BrandLogo';
+import {
+  readCandidateAdminSnapshot,
+  subscribeCandidateAdminSnapshot,
+  type CandidateReleasedResultSync,
+} from '../../../services/candidateAdminSync';
 import {
   isSubmissionReportPublished,
   readAllSprintSubmissions,
@@ -34,13 +35,10 @@ import {
   type PublishedReportPayload,
   type SprintSubmissionRecord,
   type SubmittedFileSnapshot,
-  type UxArtboardSnapshot,
-  type UxArtboardStateId,
 } from '../../../utils/sprintSubmissions';
 import {
   reportsApi,
   type ConsolidatedResultDto,
-  type ReportShareDto,
 } from '../../../utils/reportsApi';
 
 type CandidateNavSection =
@@ -57,12 +55,6 @@ interface CriterionScore {
   maxScore: number;
   note: string;
   barColor: 'teal' | 'blue';
-}
-
-interface UxCanvasChecks {
-  preserveState: boolean;
-  recoveryCta: boolean;
-  a11yContrast: boolean;
 }
 
 interface FeedbackReportRecord {
@@ -85,16 +77,6 @@ interface FeedbackReportRecord {
   sessionChecks: string[];
   submittedExplanation: string;
   files: SubmittedFileSnapshot[];
-  uxChecks: UxCanvasChecks;
-  uxScreens: Array<{
-    id: UxArtboardStateId;
-    label: string;
-    title: string;
-    helper: string;
-    ctaLabel: string;
-    secondaryLabel: string;
-    tone: UxArtboardSnapshot['tone'];
-  }>;
 }
 
 interface ReportLocationState {
@@ -102,13 +84,6 @@ interface ReportLocationState {
   activeTab?: CandidateNavSection;
   submission?: SprintSubmissionRecord;
 }
-
-const UX_STATE_ORDER: UxArtboardStateId[] = [
-  'empty',
-  'uploading',
-  'error',
-  'verified',
-];
 
 const NAV_ITEMS: {
   section: CandidateNavSection;
@@ -123,6 +98,10 @@ const NAV_ITEMS: {
   { section: 'feedback-report', label: 'Feedback Report', to: '/candidate/reports', icon: FileText },
   { section: 'profile', label: 'Profile', to: '/candidate/profile', icon: User },
 ];
+
+function normalizeId(value?: string): string {
+  return (value ?? '').trim().toLowerCase();
+}
 
 function formatDurationMinutes(elapsedSeconds: number): string {
   const mins = Math.max(1, Math.round((elapsedSeconds || 0) / 60));
@@ -165,9 +144,11 @@ function mergeDtoIntoSubmission(
   existing: SprintSubmissionRecord | undefined,
   dto: ConsolidatedResultDto,
 ): SprintSubmissionRecord {
+  const normalizedStatus = String(dto.status ?? '').toLowerCase();
   const isPublishedRemote =
-    dto.status === 'published' ||
-    dto.status === 'verified' ||
+    normalizedStatus === 'published' ||
+    normalizedStatus === 'verified' ||
+    normalizedStatus === 'released' ||
     Boolean(dto.publishedAt);
   const reportId =
     dto.reportId || existing?.reportId || `report-${dto.submissionId}`;
@@ -239,7 +220,67 @@ function mergeDtoIntoSubmission(
     approachExplanation: existing?.approachExplanation ?? '',
     notes: existing?.notes ?? '',
     uxCanvas: existing?.uxCanvas,
+    reportStatus: isPublishedRemote ? 'published' : existing?.reportStatus,
+    reportPublished: isPublishedRemote ? true : existing?.reportPublished,
+    publishedAt: isPublishedRemote
+      ? (dto.publishedAt ?? existing?.publishedAt ?? new Date().toISOString())
+      : existing?.publishedAt,
     publishedReport: mergedPublished,
+  };
+}
+
+function buildSubmissionFromReleasedSync(
+  released: CandidateReleasedResultSync,
+  existing?: SprintSubmissionRecord,
+): SprintSubmissionRecord {
+  const reportId = existing?.reportId || `report-${released.submissionId}`;
+  const mappedCriteria: PublishedCriterionScore[] | undefined =
+    released.criteriaBreakdown && released.criteriaBreakdown.length > 0
+      ? released.criteriaBreakdown.map((item) => ({
+          label: item.criterionName,
+          score: item.score,
+          maxScore: 4,
+          weight: `${item.weight}%`,
+          note: item.notes ?? '',
+          barColor: item.score >= 3 ? 'teal' : 'blue',
+        }))
+      : existing?.publishedReport?.criteria;
+
+  const releasedAt = released.releasedAt || new Date().toISOString();
+
+  return {
+    ...(existing ?? {}),
+    submissionId: released.submissionId,
+    sprintId: existing?.sprintId || 'sprint-admin-release',
+    reportId,
+    roleTitle:
+      existing?.roleTitle || released.openingTitle || 'Assessment Sprint',
+    trackLabel:
+      existing?.trackLabel || released.openingTitle || 'Verified Track',
+    submittedAt: existing?.submittedAt || releasedAt,
+    elapsedSeconds: existing?.elapsedSeconds ?? 0,
+    completedDeliverables: existing?.completedDeliverables ?? 1,
+    totalDeliverables: existing?.totalDeliverables ?? 1,
+    files: existing?.files ?? [],
+    approachExplanation: existing?.approachExplanation ?? '',
+    notes: existing?.notes ?? released.reportSummary ?? '',
+    uxCanvas: existing?.uxCanvas,
+    reportStatus: 'published',
+    reportPublished: true,
+    publishedAt: releasedAt,
+    publishedReport: {
+      ...existing?.publishedReport,
+      published: true,
+      publishedAt: releasedAt,
+      overallScore: released.score100,
+      badgeText:
+        existing?.publishedReport?.badgeText ||
+        `Admin decision: ${released.decision}`,
+      reviewerNote: released.reportSummary ?? released.feedback,
+      strengths: released.feedback ?? existing?.publishedReport?.strengths,
+      improvements: existing?.publishedReport?.improvements,
+      criteria: mappedCriteria,
+    },
   };
 }
 
@@ -266,48 +307,10 @@ function buildReportFromSubmission(
     ? new Date(published.publishedAt).toLocaleDateString()
     : null;
 
-  const uxChecks: UxCanvasChecks = {
-    preserveState: Boolean(record.uxCanvas?.checks?.preserveState),
-    recoveryCta: Boolean(record.uxCanvas?.checks?.recoveryCta),
-    a11yContrast: Boolean(record.uxCanvas?.checks?.a11yContrast),
-  };
-
-  const checkedCount = [
-    uxChecks.preserveState,
-    uxChecks.recoveryCta,
-    uxChecks.a11yContrast,
-  ].filter(Boolean).length;
-
-  const uxScreens = record.uxCanvas
-    ? UX_STATE_ORDER.map((id) => record.uxCanvas?.screens?.[id])
-        .filter((screen): screen is UxArtboardSnapshot => Boolean(screen))
-        .filter(
-          (screen) =>
-            screen.title.trim().length > 0 ||
-            screen.helper.trim().length > 0 ||
-            screen.ctaLabel.trim().length > 0,
-        )
-        .map((screen) => ({
-          id: screen.id,
-          label: screen.label,
-          title: screen.title,
-          helper: screen.helper,
-          ctaLabel: screen.ctaLabel,
-          secondaryLabel: screen.secondaryLabel,
-          tone: screen.tone,
-        }))
-    : [];
-
   const sessionChecks = [
     `Captured ${record.files.length} file snapshot${record.files.length === 1 ? '' : 's'}`,
     `Completed ${completed} of ${total} listed deliverables`,
   ];
-  if (uxScreens.length > 0 || record.uxCanvas) {
-    sessionChecks.push(
-      `Recorded ${uxScreens.length} UX artboard state${uxScreens.length === 1 ? '' : 's'}`,
-    );
-    sessionChecks.push(`UX checks: ${checkedCount}/3 verified`);
-  }
 
   const criteria: CriterionScore[] =
     published?.criteria && published.criteria.length > 0
@@ -323,7 +326,9 @@ function buildReportFromSubmission(
             label: 'Overall Admin Score',
             score: overallScore,
             maxScore: 100,
-            note: published?.reviewerNote?.trim() || 'Graded and published by admin.',
+            note:
+              published?.reviewerNote?.trim() ||
+              'Graded and published by admin.',
             barColor: overallScore >= 85 ? 'teal' : 'blue',
           },
         ];
@@ -364,8 +369,6 @@ function buildReportFromSubmission(
       record.notes?.trim() ||
       'No written explanation was attached to this submission.',
     files: record.files ?? [],
-    uxChecks,
-    uxScreens,
   };
 }
 
@@ -380,18 +383,14 @@ export function FeedbackReportPage() {
   const [submissions, setSubmissions] = useState<SprintSubmissionRecord[]>(() =>
     readAllSprintSubmissions(),
   );
+  const [adminSnapshot, setAdminSnapshot] = useState(() =>
+    readCandidateAdminSnapshot(),
+  );
   const [remoteSubmissions, setRemoteSubmissions] = useState<
     Record<string, SprintSubmissionRecord>
   >({});
   const [isSyncing, setIsSyncing] = useState(false);
   const [isDownloadingPdf, setIsDownloadingPdf] = useState(false);
-
-  const [shareModalOpen, setShareModalOpen] = useState(false);
-  const [shares, setShares] = useState<ReportShareDto[]>([]);
-  const [shareExpiresHours, setShareExpiresHours] = useState<number>(72);
-  const [isCreatingShare, setIsCreatingShare] = useState(false);
-  const [revokingShareId, setRevokingShareId] = useState<string | null>(null);
-  const [copiedShareId, setCopiedShareId] = useState<string | null>(null);
 
   useEffect(() => {
     setMobileNavOpen(false);
@@ -416,6 +415,12 @@ export function FeedbackReportPage() {
     };
   }, []);
 
+  useEffect(() => {
+    const syncAdmin = () => setAdminSnapshot(readCandidateAdminSnapshot());
+    syncAdmin();
+    return subscribeCandidateAdminSnapshot(syncAdmin);
+  }, []);
+
   const allSubmissionsSource = useMemo<SprintSubmissionRecord[]>(() => {
     const byKey = new Map<string, SprintSubmissionRecord>();
 
@@ -434,6 +439,37 @@ export function FeedbackReportPage() {
       });
     }
 
+    const candidateKeys = new Set<string>();
+    for (const sub of adminSnapshot.submissions) {
+      candidateKeys.add(normalizeId(sub.id));
+      candidateKeys.add(normalizeId(sub.candidateId));
+      if (sub.candidateEmail) candidateKeys.add(normalizeId(sub.candidateEmail));
+    }
+
+    for (const released of adminSnapshot.releasedResults) {
+      const matchesCandidate =
+        candidateKeys.size === 0 ||
+        candidateKeys.has(normalizeId(released.submissionId)) ||
+        candidateKeys.has(normalizeId(released.candidateId)) ||
+        Array.from(byKey.keys()).some(
+          (k) => normalizeId(k) === normalizeId(released.submissionId),
+        );
+
+      if (!matchesCandidate) continue;
+
+      const existing =
+        byKey.get(released.submissionId) ??
+        Array.from(byKey.values()).find(
+          (item) =>
+            normalizeId(item.submissionId) ===
+              normalizeId(released.submissionId) ||
+            normalizeId(item.reportId) === normalizeId(released.submissionId),
+        );
+
+      const merged = buildSubmissionFromReleasedSync(released, existing);
+      byKey.set(merged.submissionId, merged);
+    }
+
     const source = Array.from(byKey.values());
     if (
       locationState?.submission &&
@@ -444,7 +480,12 @@ export function FeedbackReportPage() {
       source.unshift(locationState.submission);
     }
     return source;
-  }, [submissions, remoteSubmissions, locationState?.submission]);
+  }, [
+    submissions,
+    remoteSubmissions,
+    adminSnapshot,
+    locationState?.submission,
+  ]);
 
   const feedbackReports = useMemo<Record<string, FeedbackReportRecord>>(() => {
     const map: Record<string, FeedbackReportRecord> = {};
@@ -494,7 +535,7 @@ export function FeedbackReportPage() {
       setSelectedId(feedbackReports[reportId].id);
       return;
     }
-    if (!selectedId && reportList[0]) {
+    if (reportList[0] && (!selectedId || !feedbackReports[selectedId])) {
       setSelectedId(reportList[0].id);
     }
   }, [reportId, feedbackReports, reportList, selectedId]);
@@ -681,12 +722,6 @@ export function FeedbackReportPage() {
   }
 
   function downloadTextSummaryFallback(targetReport: FeedbackReportRecord) {
-    const checkedCount = [
-      targetReport.uxChecks.preserveState,
-      targetReport.uxChecks.recoveryCta,
-      targetReport.uxChecks.a11yContrast,
-    ].filter(Boolean).length;
-
     const content = [
       targetReport.title,
       `Score: ${targetReport.overallScore}/100 (${targetReport.badgeText})`,
@@ -698,7 +733,6 @@ export function FeedbackReportPage() {
       '',
       `Strengths: ${targetReport.strengths}`,
       `Next improvements: ${targetReport.improvements}`,
-      `UX checks (${checkedCount}/3): preserveState=${targetReport.uxChecks.preserveState}, recoveryCta=${targetReport.uxChecks.recoveryCta}, a11yContrast=${targetReport.uxChecks.a11yContrast}`,
       `Submitted explanation: ${targetReport.submittedExplanation}`,
     ].join('\n');
 
@@ -727,65 +761,6 @@ export function FeedbackReportPage() {
       downloadTextSummaryFallback(report);
     } finally {
       setIsDownloadingPdf(false);
-    }
-  }
-
-  async function openShareModal() {
-    if (!report) return;
-    setShareModalOpen(true);
-    try {
-      const res = await reportsApi.listShares(report.id);
-      setShares(res.items ?? []);
-    } catch {
-      setShares([]);
-    }
-  }
-
-  async function handleCreateShare() {
-    if (!report || isCreatingShare) return;
-    setIsCreatingShare(true);
-    try {
-      const created = await reportsApi.createShare({
-        reportId: report.id,
-        expiresInHours: shareExpiresHours,
-      });
-      setShares((prev) => [created, ...prev]);
-      setNotice('Created a new report sharing credential.');
-    } catch {
-      setNotice('Could not create share link right now. Please try again.');
-    } finally {
-      setIsCreatingShare(false);
-    }
-  }
-
-  async function handleRevokeShare(shareId: string) {
-    if (revokingShareId) return;
-    setRevokingShareId(shareId);
-    try {
-      const revoked = await reportsApi.revokeShare(shareId);
-      setShares((prev) =>
-        prev.map((s) => (s.shareId === shareId ? { ...s, ...revoked } : s)),
-      );
-      setNotice(`Revoked share ${shareId}.`);
-    } catch {
-      setNotice('Failed to revoke share link.');
-    } finally {
-      setRevokingShareId(null);
-    }
-  }
-
-  async function handleCopyShareLink(share: ReportShareDto) {
-    const params = new URLSearchParams({
-      shareId: share.shareId,
-      reportId: share.reportId,
-    });
-    const shareUrl = `${window.location.origin}/employer/dashboard?${params.toString()}`;
-    try {
-      await navigator.clipboard.writeText(shareUrl);
-      setCopiedShareId(share.shareId);
-      window.setTimeout(() => setCopiedShareId(null), 2000);
-    } catch {
-      setNotice(`Share ID: ${share.shareId}`);
     }
   }
 
@@ -921,7 +896,7 @@ export function FeedbackReportPage() {
   }, [reportList, pendingSubmissions]);
 
   return (
-    <div className="flex min-h-screen w-full max-w-full flex-col overflow-x-hidden bg-[#F3F7F6] font-sans text-[#0F172A] lg:flex-row">
+    <div className="min-h-screen w-full max-w-full overflow-x-hidden bg-[#F3F7F6] font-sans text-[#0F172A]">
       <header className="sticky top-0 z-30 flex h-14 items-center justify-between gap-2 border-b border-slate-200/80 bg-white px-4 lg:hidden">
         <div className="flex min-w-0 items-center gap-2.5">
           <button
@@ -936,30 +911,20 @@ export function FeedbackReportPage() {
         </div>
 
         {report && (
-          <div className="flex shrink-0 items-center gap-1.5">
-            <button
-              type="button"
-              onClick={() => void openShareModal()}
-              aria-label="Share report"
-              className="inline-flex h-10 w-10 items-center justify-center rounded-lg border border-slate-200 bg-white text-slate-700 hover:bg-slate-50"
-            >
-              <Share2 className="h-4 w-4 text-[#0B7B71]" />
-            </button>
-            <button
-              type="button"
-              disabled={isDownloadingPdf}
-              onClick={() => void handleDownloadReport()}
-              aria-label="Download PDF"
-              className="inline-flex h-10 items-center gap-1.5 rounded-lg bg-[#0B7B71] px-3 text-xs font-semibold text-white hover:bg-[#09645C] disabled:opacity-60"
-            >
-              <Download className="h-3.5 w-3.5" />
-              <span>PDF</span>
-            </button>
-          </div>
+          <button
+            type="button"
+            disabled={isDownloadingPdf}
+            onClick={() => void handleDownloadReport()}
+            aria-label="Download PDF"
+            className="inline-flex h-10 items-center gap-1.5 rounded-lg bg-[#0B7B71] px-3 text-xs font-semibold text-white hover:bg-[#09645C] disabled:opacity-60"
+          >
+            <Download className="h-3.5 w-3.5" />
+            <span>PDF</span>
+          </button>
         )}
       </header>
 
-      <aside className="hidden w-52 shrink-0 flex-col justify-between border-r border-slate-200/80 bg-white px-3.5 py-5 lg:flex">
+      <aside className="hidden w-52 shrink-0 flex-col justify-between overflow-y-auto border-r border-slate-200/80 bg-white px-3.5 py-5 lg:fixed lg:inset-y-0 lg:left-0 lg:z-20 lg:flex">
         {sidebarContent}
       </aside>
 
@@ -971,13 +936,13 @@ export function FeedbackReportPage() {
             onClick={() => setMobileNavOpen(false)}
             className="fixed inset-0 bg-slate-950/45"
           />
-          <aside className="relative z-10 flex w-64 max-w-[82vw] flex-col justify-between bg-white px-3.5 py-5 shadow-xl">
+          <aside className="relative z-10 flex w-64 max-w-[82vw] flex-col justify-between overflow-y-auto bg-white px-3.5 py-5 shadow-xl">
             {sidebarContent}
           </aside>
         </div>
       )}
 
-      <main className="min-w-0 flex-1 overflow-x-hidden px-4 py-5 sm:px-6 lg:px-10 lg:py-7">
+      <main className="min-w-0 flex-1 overflow-x-hidden px-4 py-5 sm:px-6 lg:pl-62 lg:pr-10 lg:py-7">
         <div className="mx-auto max-w-5xl space-y-5">
           {notice && (
             <div className="flex items-center justify-between gap-3 rounded-xl border border-[#0B7B71]/25 bg-[#E6F4F2] px-4 py-2.5 text-xs text-[#09645C]">
@@ -1204,16 +1169,7 @@ export function FeedbackReportPage() {
                     </div>
                   </div>
 
-                  <div className="flex flex-wrap items-center gap-2 shrink-0 xl:flex-nowrap">
-                    <button
-                      type="button"
-                      onClick={() => void openShareModal()}
-                      className="inline-flex min-h-10 flex-1 items-center justify-center gap-2 rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 sm:flex-initial"
-                    >
-                      <Share2 className="h-3.5 w-3.5 text-[#0B7B71]" />
-                      <span>Share report</span>
-                    </button>
-
+                  <div className="flex shrink-0 flex-wrap items-center gap-2 xl:flex-nowrap">
                     <button
                       type="button"
                       disabled={isDownloadingPdf}
@@ -1346,47 +1302,6 @@ export function FeedbackReportPage() {
                         </div>
                       </div>
                     )}
-
-                    {report.uxScreens.length > 0 && (
-                      <div className="mt-5">
-                        <div className="flex items-center gap-2 text-xs font-bold text-[#0F172A]">
-                          <Layers className="h-3.5 w-3.5 text-[#1F53C4]" />
-                          <span>UX artboard states</span>
-                        </div>
-                        <div className="mt-2.5 grid grid-cols-1 gap-3 sm:grid-cols-2">
-                          {report.uxScreens.map((screen) => (
-                            <div
-                              key={screen.id}
-                              className="rounded-lg border border-slate-200/80 bg-[#FAFBFB] p-3.5"
-                            >
-                              <span className="inline-block rounded-full bg-[#DFF2EE] px-2 py-0.5 text-[10px] font-semibold text-[#0B7B71]">
-                                {screen.label}
-                              </span>
-                              {screen.title && (
-                                <p className="mt-2 text-xs font-bold text-slate-900">
-                                  {screen.title}
-                                </p>
-                              )}
-                              {screen.helper && (
-                                <p className="mt-1 text-[11px] text-slate-600">
-                                  {screen.helper}
-                                </p>
-                              )}
-                              {screen.ctaLabel && (
-                                <p className="mt-2 text-[10px] font-semibold text-[#0B7B71]">
-                                  Primary CTA: {screen.ctaLabel}
-                                </p>
-                              )}
-                              {screen.secondaryLabel && (
-                                <p className="mt-0.5 text-[10px] text-slate-500">
-                                  Secondary: {screen.secondaryLabel}
-                                </p>
-                              )}
-                            </div>
-                          ))}
-                        </div>
-                      </div>
-                    )}
                   </div>
 
                   <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
@@ -1453,106 +1368,6 @@ export function FeedbackReportPage() {
           )}
         </div>
       </main>
-
-      {shareModalOpen && report && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/50 p-4">
-          <div className="flex max-h-[85dvh] w-full max-w-lg flex-col overflow-y-auto rounded-2xl border border-slate-200 bg-white p-5 shadow-xl sm:p-6">
-            <div className="flex items-center justify-between gap-2">
-              <div className="min-w-0">
-                <h2 className="text-sm font-bold text-[#0F172A]">
-                  Share Report Credentials
-                </h2>
-                <p className="truncate text-[11px] text-slate-500">
-                  Report {report.id} · Candidate-owned access
-                </p>
-              </div>
-              <button
-                type="button"
-                aria-label="Close share modal"
-                onClick={() => setShareModalOpen(false)}
-                className="rounded-lg p-1.5 text-slate-500 hover:bg-slate-100"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-
-            <div className="mt-4 flex flex-col gap-2 sm:flex-row sm:items-center">
-              <select
-                value={shareExpiresHours}
-                onChange={(e) => setShareExpiresHours(Number(e.target.value))}
-                className="min-h-10 rounded-lg border border-slate-200 bg-[#F8FAFC] px-3 py-2 text-xs text-[#0F172A]"
-              >
-                <option value={24}>Expires in 24h</option>
-                <option value={72}>Expires in 72h</option>
-                <option value={168}>Expires in 7 days</option>
-              </select>
-              <button
-                type="button"
-                disabled={isCreatingShare}
-                onClick={() => void handleCreateShare()}
-                className="min-h-10 rounded-lg bg-[#0B7B71] px-4 py-2 text-xs font-semibold text-white hover:bg-[#09645C] disabled:opacity-60"
-              >
-                {isCreatingShare ? 'Creating...' : 'Create share link'}
-              </button>
-            </div>
-
-            <div className="mt-4 max-h-64 space-y-2 overflow-y-auto">
-              {shares.length === 0 ? (
-                <p className="rounded-lg bg-[#F8FAFC] p-4 text-center text-xs text-slate-500">
-                  No active or past shares for this report yet.
-                </p>
-              ) : (
-                shares.map((share) => {
-                  const isRevoked = Boolean(share.revokedAt);
-                  return (
-                    <div
-                      key={share.shareId}
-                      className="flex flex-col justify-between gap-2.5 rounded-lg border border-slate-200/80 bg-[#F8FAFC] px-3 py-2.5 text-xs sm:flex-row sm:items-center"
-                    >
-                      <div className="min-w-0">
-                        <p className="truncate font-mono font-semibold text-[#0F172A]">
-                          {share.shareId}
-                        </p>
-                        <p className="text-[10px] text-slate-500">
-                          {isRevoked
-                            ? `Revoked ${new Date(share.revokedAt!).toLocaleDateString()}`
-                            : share.expiresAt
-                              ? `Expires ${new Date(share.expiresAt).toLocaleDateString()}`
-                              : 'Active'}
-                        </p>
-                      </div>
-                      <div className="flex shrink-0 items-center gap-1.5">
-                        <button
-                          type="button"
-                          disabled={isRevoked}
-                          onClick={() => void handleCopyShareLink(share)}
-                          className="inline-flex min-h-8 items-center gap-1 rounded-md border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-40"
-                        >
-                          <Copy className="h-3 w-3" />
-                          <span>
-                            {copiedShareId === share.shareId ? 'Copied' : 'Copy'}
-                          </span>
-                        </button>
-                        {!isRevoked && (
-                          <button
-                            type="button"
-                            disabled={revokingShareId === share.shareId}
-                            onClick={() => void handleRevokeShare(share.shareId)}
-                            className="inline-flex min-h-8 items-center gap-1 rounded-md bg-rose-50 px-2.5 py-1 text-[11px] font-semibold text-rose-700 hover:bg-rose-100 disabled:opacity-40"
-                          >
-                            <Ban className="h-3 w-3" />
-                            <span>Revoke</span>
-                          </button>
-                        )}
-                      </div>
-                    </div>
-                  );
-                })
-              )}
-            </div>
-          </div>
-        </div>
-      )}
     </div>
   );
 }

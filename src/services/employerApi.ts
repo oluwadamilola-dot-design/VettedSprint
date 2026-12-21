@@ -38,17 +38,53 @@ export interface EmployerWorkspaceSnapshot {
   }>;
 }
 
+type EmployerReportsResponse =
+  | EmployerCandidateReport[]
+  | {
+      items?: EmployerCandidateReport[];
+      reports?: EmployerCandidateReport[];
+      data?: EmployerCandidateReport[];
+    };
+
 function employerHeaders(accessToken?: string): HeadersInit | undefined {
-  const token = accessToken || getAccessToken();
+  const token = accessToken?.trim() || getAccessToken();
   return token ? { Authorization: `Bearer ${token}` } : undefined;
 }
 
-export function fetchEmployerSprintReports(jobId?: string, accessToken?: string) {
+function extractStatusCode(err: unknown): number | undefined {
+  if (!err || typeof err !== 'object') return undefined;
+  const record = err as {
+    status?: number;
+    statusCode?: number;
+    response?: { status?: number };
+  };
+  return record.status ?? record.statusCode ?? record.response?.status;
+}
+
+export async function fetchEmployerSprintReports(
+  jobId?: string,
+  accessToken?: string,
+): Promise<{ items: EmployerCandidateReport[] }> {
   const qs = jobId ? `?job_id=${encodeURIComponent(jobId)}` : '';
-  return apiRequest<{ items: EmployerCandidateReport[] }>(
-    `${EMPLOYER_BASE}/sprint-reports${qs}`,
-    { method: 'GET', headers: employerHeaders(accessToken) },
-  );
+
+  try {
+    const payload = await apiRequest<EmployerReportsResponse>(
+      `${EMPLOYER_BASE}/sprint-reports${qs}`,
+      { method: 'GET', headers: employerHeaders(accessToken) },
+    );
+
+    if (Array.isArray(payload)) return { items: payload };
+    if (Array.isArray(payload?.items)) return { items: payload.items };
+    if (Array.isArray(payload?.reports)) return { items: payload.reports };
+    if (Array.isArray(payload?.data)) return { items: payload.data };
+    return { items: [] };
+  } catch (err) {
+    const status = extractStatusCode(err);
+    if (status === 404 || status === 401 || status === 403) {
+      return { items: [] };
+    }
+    throw err;
+  }
 }
 
 export function fetchEmployerCandidateWorkspace(

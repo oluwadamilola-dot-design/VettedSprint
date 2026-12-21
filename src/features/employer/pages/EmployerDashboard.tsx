@@ -44,6 +44,28 @@ import {
   type UxArtboardSnapshot,
   type UxArtboardStateId,
 } from '../../../utils/sprintSubmissions';
+import {
+  publishEmployerJobToAdmin,
+  publishEmployerProfileToAdmin,
+  publishShortlistedCandidateToAdmin,
+} from '../../../services/employerAdminSync';
+import {
+  readCandidateAdminSnapshot,
+  subscribeCandidateAdminSnapshot,
+  syncEmployerShortlistToCandidateSnapshot,
+  type CandidateReleasedResultSync,
+} from '../../../services/candidateAdminSync';
+import {
+  readAdminShortlists,
+  removeShortlistRecord,
+  subscribeShortlists,
+  upsertShortlistRecord,
+  type ShortlistStage,
+} from '../../../services/shortlistSync';
+import {
+  reportsApi,
+  type ConsolidatedResultDto,
+} from '../../../utils/reportsApi';
 
 type EmployerSection =
   | 'vetted-talent'
@@ -95,6 +117,8 @@ interface UxCanvasChecks {
 
 interface VettedCandidateRow {
   id: string;
+  candidateId?: string;
+  candidateEmail?: string;
   code: string;
   locationTrack: string;
   track: Exclude<TrackFilter, 'All tracks'>;
@@ -142,6 +166,10 @@ interface PostedJobRow {
 
 interface ShortlistedRow {
   id: string;
+  submissionId: string;
+  candidateId?: string;
+  candidateEmail?: string;
+  jobId: string;
   code: string;
   score: string;
   statusPill: string;
@@ -165,6 +193,18 @@ interface BackendTaskBinding {
   latestDraftVersionId?: string;
   versions?: TaskRecord['versions'];
 }
+
+type ExtendedReportDto = ConsolidatedResultDto & {
+  reportId?: string;
+  candidateId?: string;
+  candidateEmail?: string;
+  roleTitle?: string;
+  trackLabel?: string;
+  submittedAt?: string;
+  elapsedSeconds?: number;
+  approachExplanation?: string;
+  files?: SubmittedFileSnapshot[];
+};
 
 const UX_STATE_ORDER: UxArtboardStateId[] = [
   'empty',
@@ -205,7 +245,26 @@ export interface ActiveEmployerSession {
   companyName: string;
 }
 
-function resolveInitialSection(pathname: string): EmployerSection {
+function normalizeId(value?: string): string {
+  return (value ?? '').trim().toLowerCase();
+}
+
+function stripFiveDaySuffix(badge?: string): string {
+  const raw = (badge ?? '').trim();
+  if (!raw) return 'Live';
+  const cleaned = raw
+    .replace(/\s*[·|\-–—]?\s*\b5\s*days?\b/gi, '')
+    .replace(/\s{2,}/g, ' ')
+    .replace(/^[·|\-–—\s]+|[·|\-–—\s]+$/g, '')
+    .trim();
+  return cleaned || 'Live';
+}
+
+function resolveInitialSection(pathname: string, search: string): EmployerSection {
+  const params = new URLSearchParams(search);
+  if (params.get('shareId') || params.get('reportId')) {
+    return 'candidate-dossier';
+  }
   if (
     pathname.includes('/employer/jobs') ||
     pathname.includes('/posted-jobs')
@@ -502,14 +561,23 @@ function readEmployerPostedJobs(employerId: string): PostedJobRow[] {
     if (!raw) return [];
     const parsed = JSON.parse(raw) as unknown;
     if (Array.isArray(parsed)) {
-      return parsed.filter((item): item is PostedJobRow =>
-        Boolean(item && typeof item === 'object'),
-      );
+      return parsed
+        .filter((item): item is PostedJobRow =>
+          Boolean(item && typeof item === 'object'),
+        )
+        .map((job) => ({
+          ...job,
+          sprintBadge: stripFiveDaySuffix(job.sprintBadge),
+        }));
     }
     if (parsed && typeof parsed === 'object') {
       const map = parsed as Record<string, unknown>;
       const list = map[employerId];
-      return Array.isArray(list) ? (list as PostedJobRow[]) : [];
+      if (!Array.isArray(list)) return [];
+      return (list as PostedJobRow[]).map((job) => ({
+        ...job,
+        sprintBadge: stripFiveDaySuffix(job.sprintBadge),
+      }));
     }
     return [];
   } catch {
@@ -523,6 +591,11 @@ function writeEmployerPostedJobs(
 ): void {
   if (typeof window === 'undefined' || !employerId) return;
   try {
+    const normalizedJobs = jobs.map((job) => ({
+      ...job,
+      sprintBadge: stripFiveDaySuffix(job.sprintBadge),
+    }));
+
     const raw = localStorage.getItem(EMPLOYER_POSTED_LISTS_BY_ID_KEY);
     const parsed = raw ? (JSON.parse(raw) as unknown) : {};
     const map: Record<string, unknown> =
@@ -530,7 +603,7 @@ function writeEmployerPostedJobs(
         ? (parsed as Record<string, unknown>)
         : {};
 
-    map[employerId] = jobs;
+    map[employerId] = normalizedJobs;
     localStorage.setItem(EMPLOYER_POSTED_LISTS_BY_ID_KEY, JSON.stringify(map));
 
     const metaRaw = localStorage.getItem(EMPLOYER_POSTED_META_BY_ID_KEY);
@@ -540,7 +613,7 @@ function writeEmployerPostedJobs(
         ? (metaParsed as Record<string, unknown>)
         : {};
 
-    for (const job of jobs) {
+    for (const job of normalizedJobs) {
       metaMap[job.id] = {
         id: job.id,
         jobId: job.id,
@@ -635,6 +708,29 @@ function formatDossierSubtitle(
   return parts.join(' · ');
 }
 
+function extractCandidateEmail(
+  rawSub: Record<string, unknown>,
+  publishedRecord?: Record<string, unknown>,
+): string | undefined {
+  const profileObj =
+    rawSub.profile && typeof rawSub.profile === 'object'
+      ? (rawSub.profile as Record<string, unknown>)
+      : undefined;
+
+  const candidates = [
+    rawSub.candidateEmail,
+    rawSub.email,
+    profileObj?.email,
+    publishedRecord?.candidateEmail,
+  ];
+  for (const val of candidates) {
+    if (typeof val === 'string' && val.trim()) {
+      return val.trim();
+    }
+  }
+  return undefined;
+}
+
 function readSubmittedCandidatesFromStorage(): VettedCandidateRow[] {
   const records = readAllSprintSubmissions();
   return records
@@ -649,6 +745,12 @@ function readSubmittedCandidatesFromStorage(): VettedCandidateRow[] {
         | Record<string, unknown>
         | undefined;
       const flagged = hasMalpracticeFlag(sub, rawSub, publishedRecord);
+
+      const candidateId =
+        typeof rawSub.candidateId === 'string' && rawSub.candidateId.trim()
+          ? rawSub.candidateId.trim()
+          : undefined;
+      const candidateEmail = extractCandidateEmail(rawSub, publishedRecord);
 
       const pct =
         typeof publishedReport?.overallScore === 'number'
@@ -705,6 +807,8 @@ function readSubmittedCandidatesFromStorage(): VettedCandidateRow[] {
 
       return {
         id: sub.submissionId || `sub-${idx + 1}`,
+        candidateId,
+        candidateEmail,
         code: `CAND-${String(idx + 1).padStart(3, '0')}`,
         locationTrack: `Remote · ${sub.trackLabel || 'Assessment'}`,
         track,
@@ -742,6 +846,214 @@ function readSubmittedCandidatesFromStorage(): VettedCandidateRow[] {
     });
 }
 
+function mapReleasedSyncToCandidateRow(
+  released: CandidateReleasedResultSync,
+  existing?: VettedCandidateRow,
+): VettedCandidateRow {
+  const scoreValue = Math.max(
+    0,
+    Math.min(100, Math.round(released.score100 ?? existing?.scoreValue ?? 0)),
+  );
+  const trackLabel =
+    released.openingTitle || existing?.locationTrack || 'Assessment';
+  const lowerTrack = trackLabel.toLowerCase();
+  const track: Exclude<TrackFilter, 'All tracks'> = lowerTrack.includes('data')
+    ? 'Data Analysis'
+    : lowerTrack.includes('product') || lowerTrack.includes('ux')
+      ? 'Product'
+      : 'Backend';
+
+  const criteria =
+    released.criteriaBreakdown && released.criteriaBreakdown.length > 0
+      ? released.criteriaBreakdown.map((item) => ({
+          label: item.criterionName,
+          weight: `${item.weight}%`,
+          score: Math.min(100, Math.round((item.score / 4) * 100)),
+          note: item.notes ?? '',
+        }))
+      : (existing?.criteria ?? [
+          {
+            label: 'Overall Admin Score',
+            weight: '100%',
+            score: scoreValue,
+            note:
+              released.reportSummary ??
+              released.feedback ??
+              'Released by admin.',
+          },
+        ]);
+
+  return {
+    id: released.submissionId || existing?.id || `release-${released.candidateId}`,
+    candidateId: released.candidateId || existing?.candidateId,
+    candidateEmail: released.candidateEmail ?? existing?.candidateEmail,
+    code:
+      existing?.code ??
+      `CAND-${(released.submissionId || released.candidateId || 'REL').slice(-3).toUpperCase()}`,
+    locationTrack: `Remote · ${trackLabel}`,
+    track,
+    sprintName:
+      released.openingTitle ?? existing?.sprintName ?? 'Assessment Sprint',
+    duration: existing?.duration ?? '—',
+    durationMinutes: existing?.durationMinutes ?? 0,
+    scoreValue,
+    score: `${scoreValue}/100`,
+    scoreTone: scoreValue >= 85 ? 'teal' : 'blue',
+    integrity: 'Verified',
+    roleTitle:
+      released.openingTitle ?? existing?.roleTitle ?? 'Assessment Sprint',
+    submittedDate: released.releasedAt
+      ? new Date(released.releasedAt).toLocaleDateString()
+      : (existing?.submittedDate ?? new Date().toLocaleDateString()),
+    submissionMethod: existing?.submissionMethod ?? 'Admin Released Report',
+    reportId: existing?.reportId ?? `report-${released.submissionId}`,
+    reportPublished: true,
+    strengths: released.feedback ?? existing?.strengths,
+    improvements: existing?.improvements,
+    adminNote: released.reportSummary ?? released.feedback ?? existing?.adminNote,
+    explanation:
+      released.reportSummary ??
+      existing?.explanation ??
+      'Released by VettedSprint Admin.',
+    files: existing?.files ?? [],
+    uxScreens: existing?.uxScreens ?? [],
+    uxChecks: existing?.uxChecks ?? {
+      preserveState: false,
+      recoveryCta: false,
+      a11yContrast: false,
+    },
+    criteria,
+    commits: existing?.commits ?? 'Verified',
+    plagiarism: existing?.plagiarism ?? 'Clean',
+    declaration: existing?.declaration ?? 'Verified by VettedSprint Admin',
+  };
+}
+
+function mapReportDtoToCandidateRow(
+  dto: ExtendedReportDto,
+  existing?: VettedCandidateRow,
+): VettedCandidateRow {
+  const scoreValue =
+    typeof dto.overallScore === 'number'
+      ? Math.max(0, Math.min(100, Math.round(dto.overallScore)))
+      : (existing?.scoreValue ?? 0);
+
+  const trackLabel = dto.trackLabel || existing?.locationTrack || 'Assessment';
+  const lowerTrack = trackLabel.toLowerCase();
+  const track: Exclude<TrackFilter, 'All tracks'> = lowerTrack.includes('data')
+    ? 'Data Analysis'
+    : lowerTrack.includes('product') || lowerTrack.includes('ux')
+      ? 'Product'
+      : 'Backend';
+
+  const criteria =
+    dto.criteria && dto.criteria.length > 0
+      ? dto.criteria.map((c) => {
+          const maxScore = Math.max(1, c.maxScore ?? 100);
+          return {
+            label: c.label,
+            weight: `${maxScore}%`,
+            score: Math.min(100, Math.round((c.score / maxScore) * 100)),
+            note: c.note ?? '',
+          };
+        })
+      : (existing?.criteria ?? [
+          {
+            label: 'Overall Score',
+            weight: '100%',
+            score: scoreValue,
+            note: dto.reviewerNote ?? 'Published by admin.',
+          },
+        ]);
+
+  return {
+    id: dto.submissionId || existing?.id || dto.reportId || 'shared-report',
+    candidateId: dto.candidateId ?? existing?.candidateId,
+    candidateEmail: dto.candidateEmail ?? existing?.candidateEmail,
+    code:
+      existing?.code ??
+      `CAND-${(dto.submissionId || dto.reportId || 'SHR').slice(-3).toUpperCase()}`,
+    locationTrack: trackLabel.startsWith('Remote')
+      ? trackLabel
+      : `Remote · ${trackLabel}`,
+    track,
+    sprintName:
+      dto.roleTitle ?? existing?.sprintName ?? 'Shared Assessment Sprint',
+    duration: dto.elapsedSeconds
+      ? `${Math.max(1, Math.round(dto.elapsedSeconds / 60))} min`
+      : (existing?.duration ?? '—'),
+    durationMinutes: dto.elapsedSeconds
+      ? Math.max(1, Math.round(dto.elapsedSeconds / 60))
+      : (existing?.durationMinutes ?? 0),
+    scoreValue,
+    score: `${scoreValue}/100`,
+    scoreTone: scoreValue >= 85 ? 'teal' : 'blue',
+    integrity: 'Verified',
+    roleTitle: dto.roleTitle ?? existing?.roleTitle ?? 'Assessment Sprint',
+    submittedDate: dto.submittedAt
+      ? new Date(dto.submittedAt).toLocaleDateString()
+      : dto.publishedAt
+        ? new Date(dto.publishedAt).toLocaleDateString()
+        : (existing?.submittedDate ?? new Date().toLocaleDateString()),
+    submissionMethod: existing?.submissionMethod ?? 'Admin Shared Report',
+    reportId: dto.reportId ?? existing?.reportId,
+    reportPublished: true,
+    strengths: dto.strengths ?? existing?.strengths,
+    improvements: dto.improvements ?? existing?.improvements,
+    adminNote: dto.reviewerNote ?? existing?.adminNote,
+    explanation:
+      dto.approachExplanation ??
+      existing?.explanation ??
+      'Shared via admin report link.',
+    files:
+      dto.files && dto.files.length > 0 ? dto.files : (existing?.files ?? []),
+    uxScreens: existing?.uxScreens ?? [],
+    uxChecks: existing?.uxChecks ?? {
+      preserveState: false,
+      recoveryCta: false,
+      a11yContrast: false,
+    },
+    criteria,
+    commits: existing?.commits ?? 'Verified',
+    plagiarism: existing?.plagiarism ?? 'Clean',
+    declaration: existing?.declaration ?? 'Shared by VettedSprint Admin',
+  };
+}
+
+function mergeCandidateRow(
+  existing: VettedCandidateRow | undefined,
+  remote: VettedCandidateRow,
+): VettedCandidateRow {
+  if (!existing) return remote;
+  const hasRemoteDuration = remote.durationMinutes > 0;
+
+  return {
+    ...existing,
+    ...remote,
+    id: existing.id || remote.id,
+    candidateId: remote.candidateId ?? existing.candidateId,
+    candidateEmail: remote.candidateEmail ?? existing.candidateEmail,
+    code: existing.code || remote.code,
+    reportId: remote.reportId ?? existing.reportId,
+    reportPublished: true,
+    integrity: remote.integrity ?? existing.integrity,
+    duration: hasRemoteDuration ? remote.duration : existing.duration,
+    durationMinutes: hasRemoteDuration
+      ? remote.durationMinutes
+      : existing.durationMinutes,
+    scoreValue: remote.scoreValue ?? existing.scoreValue,
+    score: remote.score ?? existing.score,
+    adminNote: remote.adminNote ?? existing.adminNote,
+    strengths: remote.strengths ?? existing.strengths,
+    improvements: remote.improvements ?? existing.improvements,
+    explanation: remote.explanation || existing.explanation,
+    files: remote.files.length > 0 ? remote.files : existing.files,
+    uxScreens:
+      remote.uxScreens.length > 0 ? remote.uxScreens : existing.uxScreens,
+    criteria: remote.criteria.length > 0 ? remote.criteria : existing.criteria,
+  };
+}
+
 function mapTaskRecordToPostedJob(
   task: TaskRecord,
   existing?: PostedJobRow,
@@ -773,7 +1085,7 @@ function mapTaskRecordToPostedJob(
     compensation: existing?.compensation || 'Competitive',
     workType: existing?.workType || 'Full-time',
     sprintName: `${title} · v${publishedVersion?.versionNumber ?? 1}`,
-    sprintBadge: isPublished ? 'Live' : 'Draft',
+    sprintBadge: stripFiveDaySuffix(isPublished ? 'Live' : 'Draft'),
     sprintSummary:
       publishedVersion?.description?.trim() ||
       existing?.sprintSummary ||
@@ -842,6 +1154,16 @@ export function EmployerDashboard() {
   const [isPublishingSprint, setIsPublishingSprint] = useState(false);
   const [editingJobId, setEditingJobId] = useState<string | null>(null);
 
+  const [adminSnapshot, setAdminSnapshot] = useState(() =>
+    readCandidateAdminSnapshot(),
+  );
+  const [sharedShortlists, setSharedShortlists] = useState(() =>
+    readAdminShortlists(),
+  );
+  const [remoteSharedCandidates, setRemoteSharedCandidates] = useState<
+    Record<string, VettedCandidateRow>
+  >({});
+
   const {
     jobs: backendJobs,
     isLoading: jobsLoading,
@@ -850,7 +1172,7 @@ export function EmployerDashboard() {
   } = useJobsList();
 
   const [activeNav, setActiveNav] = useState<EmployerSection>(() =>
-    resolveInitialSection(location.pathname),
+    resolveInitialSection(location.pathname, location.search),
   );
 
   const [vettedCandidates, setVettedCandidates] = useState<
@@ -914,6 +1236,214 @@ export function EmployerDashboard() {
   const [defaultSprintWindow, setDefaultSprintWindow] = useState('30 min');
 
   const [bannerMessage, setBannerMessage] = useState<string | null>(null);
+
+  const sharedParams = useMemo(() => {
+    const params = new URLSearchParams(location.search);
+    return {
+      shareId: params.get('shareId')?.trim() || '',
+      reportId: params.get('reportId')?.trim() || '',
+    };
+  }, [location.search]);
+
+  useEffect(() => {
+    const syncAdmin = () => setAdminSnapshot(readCandidateAdminSnapshot());
+    syncAdmin();
+    return subscribeCandidateAdminSnapshot(syncAdmin);
+  }, []);
+
+  useEffect(() => {
+    const syncShortlists = () => setSharedShortlists(readAdminShortlists());
+    syncShortlists();
+    return subscribeShortlists(syncShortlists);
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+
+    async function loadSharedReport() {
+      const { shareId, reportId } = sharedParams;
+      if (!shareId && !reportId) return;
+
+      try {
+        const apiWithShare = reportsApi as typeof reportsApi & {
+          getSharedReport?: (args: {
+            shareId?: string;
+            reportId?: string;
+          }) => Promise<ExtendedReportDto | null>;
+        };
+
+        const dto =
+          (shareId && apiWithShare.getSharedReport
+            ? await apiWithShare
+                .getSharedReport({ shareId, reportId })
+                .catch(() => null)
+            : null) ??
+          (reportId
+            ? ((await reportsApi
+                .getReport(reportId)
+                .catch(() => null)) as ExtendedReportDto | null)
+            : null) ??
+          (reportId
+            ? ((await reportsApi
+                .getConsolidatedResult(reportId)
+                .catch(() => null)) as ExtendedReportDto | null)
+            : null);
+
+        if (cancelled) return;
+
+        if (!dto) {
+          setBannerMessage(
+            `Shared report ${reportId || shareId} was not found from the API. Checking local and admin snapshots.`,
+          );
+          return;
+        }
+
+        const mapped = mapReportDtoToCandidateRow(dto);
+        setRemoteSharedCandidates((prev) => ({
+          ...prev,
+          [normalizeId(mapped.id)]: mapped,
+          ...(mapped.reportId
+            ? { [normalizeId(mapped.reportId)]: mapped }
+            : {}),
+        }));
+        setSelectedCandidate(mapped);
+        setActiveNav('candidate-dossier');
+      } catch {
+        // Keep existing snapshot candidates if request fails
+      }
+    }
+
+    void loadSharedReport();
+    return () => {
+      cancelled = true;
+    };
+  }, [sharedParams]);
+
+  const mergedCandidates = useMemo<VettedCandidateRow[]>(() => {
+    const byKey = new Map<string, VettedCandidateRow>();
+
+    for (const row of vettedCandidates) {
+      byKey.set(normalizeId(row.id), row);
+      if (row.reportId) byKey.set(normalizeId(row.reportId), row);
+      if (row.candidateId) byKey.set(normalizeId(row.candidateId), row);
+    }
+
+    for (const released of adminSnapshot.releasedResults) {
+      const existing =
+        byKey.get(normalizeId(released.submissionId)) ??
+        byKey.get(normalizeId(`report-${released.submissionId}`)) ??
+        Array.from(byKey.values()).find(
+          (item) =>
+            normalizeId(item.reportId) ===
+            normalizeId(`report-${released.submissionId}`),
+        );
+      const matchedSub = adminSnapshot.submissions.find(
+        (s) =>
+          normalizeId(s.id) === normalizeId(released.submissionId) ||
+          normalizeId(s.candidateId) === normalizeId(released.candidateId),
+      );
+      const enrichedReleased: CandidateReleasedResultSync = {
+        ...released,
+        candidateEmail:
+          released.candidateEmail ||
+          matchedSub?.candidateEmail ||
+          matchedSub?.profile?.email ||
+          existing?.candidateEmail,
+      };
+      const mapped = mapReleasedSyncToCandidateRow(enrichedReleased, existing);
+      byKey.set(normalizeId(mapped.id), mapped);
+      if (mapped.reportId) byKey.set(normalizeId(mapped.reportId), mapped);
+      if (mapped.candidateId)
+        byKey.set(normalizeId(mapped.candidateId), mapped);
+    }
+
+    for (const remote of Object.values(remoteSharedCandidates)) {
+      const existing =
+        byKey.get(normalizeId(remote.id)) ??
+        (remote.reportId
+          ? byKey.get(normalizeId(remote.reportId))
+          : undefined);
+      const merged = mergeCandidateRow(existing, remote);
+      byKey.set(normalizeId(merged.id), merged);
+      if (merged.reportId) byKey.set(normalizeId(merged.reportId), merged);
+      if (merged.candidateId)
+        byKey.set(normalizeId(merged.candidateId), merged);
+    }
+
+    const unique = new Map<string, VettedCandidateRow>();
+    for (const row of byKey.values()) {
+      unique.set(row.id, row);
+    }
+    return Array.from(unique.values());
+  }, [
+    vettedCandidates,
+    adminSnapshot.releasedResults,
+    adminSnapshot.submissions,
+    remoteSharedCandidates,
+  ]);
+
+  useEffect(() => {
+    const activeRecords = sharedShortlists.filter(
+      (rec) =>
+        rec.stage === 'shortlisted' ||
+        rec.stage === 'reviewing' ||
+        rec.stage === 'interview',
+    );
+
+    const matchedIds: string[] = [];
+    const rows: ShortlistedRow[] = activeRecords.map((rec) => {
+      const candidate = mergedCandidates.find(
+        (c) =>
+          normalizeId(c.id) === normalizeId(rec.submissionId) ||
+          normalizeId(c.id) === normalizeId(rec.id) ||
+          (Boolean(rec.candidateId) &&
+            normalizeId(c.candidateId) === normalizeId(rec.candidateId)) ||
+          (Boolean(rec.candidateEmail) &&
+            normalizeId(c.candidateEmail) === normalizeId(rec.candidateEmail)),
+      );
+      if (candidate) matchedIds.push(candidate.id);
+      matchedIds.push(rec.id);
+
+      const statusPill =
+        rec.stage === 'interview'
+          ? 'Interview invite sent'
+          : rec.stage === 'reviewing'
+            ? 'Availability confirmed'
+            : 'Shortlisted';
+
+      const resolvedJobId = rec.jobId ?? rec.sprintId ?? '';
+
+      return {
+        id: candidate?.id ?? rec.id,
+        submissionId: rec.submissionId || rec.id,
+        candidateId: rec.candidateId ?? candidate?.candidateId,
+        candidateEmail: rec.candidateEmail ?? candidate?.candidateEmail,
+        jobId: resolvedJobId,
+        code: candidate?.code ?? rec.candidateName ?? rec.id,
+        score: candidate?.score ?? '—',
+        statusPill,
+        statusTone: rec.stage === 'interview' ? 'blue' : 'teal',
+        metaLine: candidate
+          ? `${candidate.locationTrack} · ${candidate.duration}`
+          : 'Synced shortlist',
+        roleLine:
+          rec.candidateName || candidate?.sprintName || 'Shortlisted candidate',
+        track: candidate?.track ?? 'Backend',
+        primaryAction:
+          rec.stage === 'interview' ? 'Reschedule' : 'Send invite',
+        primaryTone: 'blue',
+      };
+    });
+
+    setShortlistedIds(Array.from(new Set(matchedIds)));
+    setShortlistedRows(rows);
+  }, [sharedShortlists, mergedCandidates]);
+
+  const taskBindingsByJobId = useMemo(
+    () => readEmployerTaskBindings(),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [postedJobs, backendTaskJobs],
+  );
 
   const hydrateTasksFromApi = useCallback(async () => {
     setIsSyncingTasks(true);
@@ -994,31 +1524,21 @@ export function EmployerDashboard() {
       const session = readActiveEmployerSession();
       const nextEmployerId = resolveEmployerScopeId();
       const nextCandidates = readSubmittedCandidatesFromStorage();
-      const gradedIds = new Set(
-        nextCandidates.filter((c) => c.reportPublished).map((c) => c.id),
-      );
 
       setActiveEmployerId(nextEmployerId);
       setSavedDraft(readEmployerSprintDraft(nextEmployerId));
       setPostedJobs(readEmployerPostedJobs(nextEmployerId));
       setVettedCandidates(nextCandidates);
-      setShortlistedIds((prev) => prev.filter((id) => gradedIds.has(id)));
-      setShortlistedRows((prev) => prev.filter((row) => gradedIds.has(row.id)));
       setSelectedCandidate((prev) => {
-        if (nextCandidates.length === 0) return null;
+        if (nextCandidates.length === 0) return prev;
         if (!prev) return nextCandidates[0];
-        return (
-          nextCandidates.find((c) => c.id === prev.id) ?? nextCandidates[0]
-        );
+        return nextCandidates.find((c) => c.id === prev.id) ?? prev;
       });
 
       if (!session) return;
-
       if (session.contactName) setHiringLead(session.contactName);
       if (session.email) setWorkEmail(session.email);
-      if (session.companyName) {
-        setProfileCompanyName(session.companyName);
-      }
+      if (session.companyName) setProfileCompanyName(session.companyName);
     };
 
     syncWorkspaceState();
@@ -1037,8 +1557,8 @@ export function EmployerDashboard() {
   }, [activeEmployerId]);
 
   useEffect(() => {
-    setActiveNav(resolveInitialSection(location.pathname));
-  }, [location.pathname]);
+    setActiveNav(resolveInitialSection(location.pathname, location.search));
+  }, [location.pathname, location.search]);
 
   const allPostedJobs = useMemo<PostedJobRow[]>(() => {
     const normalizedCompany = profileCompanyName.trim().toLowerCase();
@@ -1106,7 +1626,9 @@ export function EmployerDashboard() {
             typeof raw.compensation === 'string' ? raw.compensation : '',
           workType: 'Remote',
           sprintName: sprintTitle,
-          sprintBadge: isLive ? 'Live · 4 days' : 'Closed · Role filled',
+          sprintBadge: stripFiveDaySuffix(
+            isLive ? 'Live' : 'Closed · Role filled',
+          ),
           sprintSummary: `Sprint: ${sprintTitle} · Live opening`,
           submissionsCount:
             metrics?.submissionsCount ??
@@ -1130,9 +1652,13 @@ export function EmployerDashboard() {
 
     return Array.from(byId.values()).map((job) => {
       const metrics = metricsBySprintId[job.id];
-      if (!metrics) return job;
+      const cleanBadge = stripFiveDaySuffix(job.sprintBadge);
+      if (!metrics) {
+        return { ...job, sprintBadge: cleanBadge };
+      }
       return {
         ...job,
+        sprintBadge: cleanBadge,
         submissionsCount: metrics.submissionsCount,
         verifiedCount: metrics.verifiedCount,
         sprintSummary: `Sprint: ${job.sprintName} · ${metrics.submissionsCount} submissions · ${metrics.verifiedCount} verified`,
@@ -1153,7 +1679,7 @@ export function EmployerDashboard() {
   );
 
   const medianScoreLabel = useMemo(() => {
-    const publishedScores = vettedCandidates
+    const publishedScores = mergedCandidates
       .filter((c) => c.reportPublished)
       .map((c) => c.scoreValue)
       .filter((n) => Number.isFinite(n))
@@ -1165,62 +1691,58 @@ export function EmployerDashboard() {
         ? Math.round((publishedScores[mid - 1] + publishedScores[mid]) / 2)
         : publishedScores[mid];
     return `${median}/100`;
-  }, [vettedCandidates]);
+  }, [mergedCandidates]);
 
   const avgDurationLabel = useMemo(() => {
-    if (vettedCandidates.length === 0) return '—';
-    const total = vettedCandidates.reduce(
+    if (mergedCandidates.length === 0) return '—';
+    const total = mergedCandidates.reduce(
       (sum, c) => sum + (c.durationMinutes || 0),
       0,
     );
-    return `${Math.max(1, Math.round(total / vettedCandidates.length))} min`;
-  }, [vettedCandidates]);
+    return `${Math.max(1, Math.round(total / mergedCandidates.length))} min`;
+  }, [mergedCandidates]);
 
   useEffect(() => {
     writeEmployerPostedJobs(activeEmployerId, postedJobs);
   }, [activeEmployerId, postedJobs]);
 
-  const handleNavClick = useCallback(
-    (section: EmployerSection) => {
-      setMobileNavOpen(false);
-      setBannerMessage(null);
-      setSelectedJobForApplicants(null);
-      const nextCandidates = readSubmittedCandidatesFromStorage();
-      setVettedCandidates(nextCandidates);
-      if (section === 'candidate-dossier' && nextCandidates.length > 0) {
-        setSelectedCandidate((prev) => {
-          if (!prev) return nextCandidates[0];
-          return (
-            nextCandidates.find((c) => c.id === prev.id) ?? nextCandidates[0]
-          );
-        });
-      }
-      setActiveNav(section);
-      if (section === 'posted-jobs') {
-        void refetchJobs();
-        void hydrateTasksFromApi();
-      }
-    },
-    [refetchJobs, hydrateTasksFromApi],
-  );
-
-  const handleLogout = useCallback(() => {
-    setMobileNavOpen(false);
-    try {
-      localStorage.removeItem(EMPLOYER_AUTH_KEY);
-      localStorage.removeItem(ACTIVE_EMPLOYER_ID_KEY);
-      localStorage.removeItem('vettedsprint_auth');
-      sessionStorage.removeItem('vettedsprint_started_assessment');
-      sessionStorage.removeItem('vettedsprint_active_sprint_id');
-    } catch {
-      // ignore storage errors
+  useEffect(() => {
+    const employerKey =
+      activeEmployerId.trim().toLowerCase() || 'default-employer';
+    for (const job of allPostedJobs) {
+      publishEmployerJobToAdmin({
+        id: job.id,
+        employerId: employerKey,
+        title: job.title.trim() || 'Open Role',
+        roleTrack: job.sprintName.trim() || job.workType.trim() || 'General',
+        status: job.status === 'Live' ? 'published' : 'paused',
+        submissionCount: job.submissionsCount,
+        createdAt: new Date().toISOString(),
+      });
     }
-    navigate('/login');
-  }, [navigate]);
+  }, [activeEmployerId, allPostedJobs]);
+
+  useEffect(() => {
+    const email = workEmail.trim();
+    const company = profileCompanyName.trim();
+    if (!email && !company) return;
+
+    const employerKey =
+      activeEmployerId.trim().toLowerCase() || email.toLowerCase();
+
+    publishEmployerProfileToAdmin({
+      id: employerKey,
+      companyName: company || 'Employer Workspace',
+      contactName: hiringLead.trim() || 'Hiring Lead',
+      email,
+      verificationStatus: 'pending',
+      updatedAt: new Date().toISOString(),
+    });
+  }, [activeEmployerId, hiringLead, profileCompanyName, workEmail]);
 
   const filteredCandidates = useMemo(() => {
     const q = candidateSearch.trim().toLowerCase();
-    return vettedCandidates.filter((c) => {
+    return mergedCandidates.filter((c) => {
       const matchesTrack =
         trackFilter === 'All tracks' || c.track === trackFilter;
       if (!matchesTrack) return false;
@@ -1232,7 +1754,7 @@ export function EmployerDashboard() {
         c.roleTitle.toLowerCase().includes(q)
       );
     });
-  }, [vettedCandidates, trackFilter, candidateSearch]);
+  }, [mergedCandidates, trackFilter, candidateSearch]);
 
   const filteredPostedJobs = useMemo(() => {
     if (jobStatusFilter === 'Draft') return [];
@@ -1284,6 +1806,44 @@ export function EmployerDashboard() {
   );
   const draftJobsCount = savedDraft ? 1 : 0;
 
+  const handleNavClick = useCallback(
+    (section: EmployerSection) => {
+      setMobileNavOpen(false);
+      setBannerMessage(null);
+      setSelectedJobForApplicants(null);
+      const nextCandidates = readSubmittedCandidatesFromStorage();
+      setVettedCandidates(nextCandidates);
+      if (section === 'candidate-dossier' && mergedCandidates.length > 0) {
+        setSelectedCandidate((prev) => {
+          if (!prev) return mergedCandidates[0];
+          return (
+            mergedCandidates.find((c) => c.id === prev.id) ?? mergedCandidates[0]
+          );
+        });
+      }
+      setActiveNav(section);
+      if (section === 'posted-jobs') {
+        void refetchJobs();
+        void hydrateTasksFromApi();
+      }
+    },
+    [refetchJobs, hydrateTasksFromApi, mergedCandidates],
+  );
+
+  const handleLogout = useCallback(() => {
+    setMobileNavOpen(false);
+    try {
+      localStorage.removeItem(EMPLOYER_AUTH_KEY);
+      localStorage.removeItem(ACTIVE_EMPLOYER_ID_KEY);
+      localStorage.removeItem('vettedsprint_auth');
+      sessionStorage.removeItem('vettedsprint_started_assessment');
+      sessionStorage.removeItem('vettedsprint_active_sprint_id');
+    } catch {
+      // ignore storage errors
+    }
+    navigate('/login');
+  }, [navigate]);
+
   const handleOpenDossier = useCallback((candidate: VettedCandidateRow) => {
     setMobileNavOpen(false);
     setSelectedCandidate(candidate);
@@ -1293,7 +1853,7 @@ export function EmployerDashboard() {
 
   const handleToggleShortlist = useCallback(
     (candidateId: string) => {
-      const candidate = vettedCandidates.find((c) => c.id === candidateId);
+      const candidate = mergedCandidates.find((c) => c.id === candidateId);
       if (candidate && !candidate.reportPublished) {
         setBannerMessage(
           `Cannot shortlist ${candidate.code} until their assessment report is graded and published.`,
@@ -1301,52 +1861,59 @@ export function EmployerDashboard() {
         return;
       }
 
-      setShortlistedIds((prev) => {
-        const exists = prev.includes(candidateId);
-        if (exists) {
-          setShortlistedRows((rows) =>
-            rows.filter((row) => row.id !== candidateId),
-          );
-          return prev.filter((id) => id !== candidateId);
-        }
+      const employerKey =
+        activeEmployerId.trim().toLowerCase() || 'default-employer';
+      const linkedJobId = allPostedJobs[0]?.id ?? 'unassigned-job';
+      const isCurrentlyShortlisted = shortlistedIds.includes(candidateId);
 
-        setShortlistedRows((rows) => {
-          if (rows.some((row) => row.id === candidateId)) return rows;
-          const nextRow: ShortlistedRow = candidate
-            ? {
-                id: candidate.id,
-                code: candidate.code,
-                score: candidate.score,
-                statusPill: 'Shortlisted',
-                statusTone: 'teal',
-                metaLine: `${candidate.locationTrack} · ${candidate.duration}`,
-                roleLine: candidate.sprintName,
-                track: candidate.track,
-                primaryAction: 'Send invite',
-                primaryTone: 'blue',
-              }
-            : {
-                id: candidateId,
-                code: candidateId,
-                score: '—',
-                statusPill: 'Shortlisted',
-                statusTone: 'teal',
-                metaLine: 'Verified sprint',
-                roleLine: 'Shortlisted candidate',
-                track: 'Backend',
-                primaryAction: 'Send invite',
-                primaryTone: 'blue',
-              };
-          return [nextRow, ...rows];
+      if (isCurrentlyShortlisted) {
+        removeShortlistRecord('employer', {
+          id: candidateId,
+          submissionId: candidate?.id ?? candidateId,
+          candidateId: candidate?.candidateId,
+          candidateEmail: candidate?.candidateEmail,
         });
-        return [...prev, candidateId];
+        setBannerMessage(
+          `Removed ${candidate?.code ?? candidateId} from shortlist.`,
+        );
+        return;
+      }
+
+      const submissionId = candidate?.id ?? candidateId;
+      const candidateName = candidate?.roleTitle
+        ? `${candidate.code} (${candidate.roleTitle})`
+        : candidateId;
+
+      const payload = {
+        id: candidateId,
+        submissionId,
+        candidateId: candidate?.candidateId,
+        candidateEmail: candidate?.candidateEmail,
+        candidateName,
+        roleTitle: candidate?.roleTitle,
+        employerId: employerKey,
+        jobId: linkedJobId,
+        stage: 'shortlisted' as ShortlistStage,
+        updatedAt: new Date().toISOString(),
+      };
+
+      upsertShortlistRecord('employer', payload);
+      publishShortlistedCandidateToAdmin(payload);
+      syncEmployerShortlistToCandidateSnapshot({
+        submissionId: payload.submissionId,
+        candidateId: payload.candidateId,
+        candidateEmail: payload.candidateEmail,
+        jobId: payload.jobId,
+        updatedAt: payload.updatedAt,
       });
     },
-    [vettedCandidates],
+    [activeEmployerId, allPostedJobs, mergedCandidates, shortlistedIds],
   );
 
   const handleToggleJobAccess = useCallback(
     (jobId: string) => {
+      const employerKey =
+        activeEmployerId.trim().toLowerCase() || 'default-employer';
       setPostedJobs((prev) => {
         const updated = prev.map((job) => {
           if (job.id !== jobId) return job;
@@ -1358,10 +1925,22 @@ export function EmployerDashboard() {
             ...job,
             accessOpen: nextAccessOpen,
             status: nextStatus,
-            sprintBadge: nextAccessOpen ? 'Live · 5 days' : 'Closed · Locked',
+            sprintBadge: nextAccessOpen ? 'Live' : 'Closed · Locked',
           };
         });
         writeEmployerPostedJobs(activeEmployerId, updated);
+        const toggled = updated.find((j) => j.id === jobId);
+        if (toggled) {
+          publishEmployerJobToAdmin({
+            id: toggled.id,
+            employerId: employerKey,
+            title: toggled.title,
+            roleTrack: toggled.sprintName || toggled.workType || 'General',
+            status: toggled.status === 'Live' ? 'published' : 'paused',
+            submissionCount: toggled.submissionsCount,
+            createdAt: new Date().toISOString(),
+          });
+        }
         return updated;
       });
     },
@@ -1545,6 +2124,8 @@ export function EmployerDashboard() {
       }
 
       const jobId = editingJobId || `job-${Date.now()}`;
+      const employerKey =
+        activeEmployerId.trim().toLowerCase() || 'default-employer';
       const durationMinutes = parsedMinutes;
       setEmployerSprintDuration(jobId, Math.round(durationMinutes * 60));
 
@@ -1574,7 +2155,7 @@ export function EmployerDashboard() {
         company: resolvedCompany || 'Employer Workspace',
         location: resolvedLocation || 'Remote',
         workType: workType.trim() || 'Remote',
-        compensation: resolvedComp || 'Competitive',
+        compensation: resolvedComp,
         sprintName: trimmedSprint,
         description: roleSummary.trim() || objectiveText.trim(),
         instructions,
@@ -1684,10 +2265,10 @@ export function EmployerDashboard() {
           title: trimmedTitle,
           company: resolvedCompany || 'Employer Workspace',
           location: resolvedLocation || 'Remote',
-          compensation: resolvedComp || 'Competitive',
+          compensation: resolvedComp,
           workType: workType.trim() || 'Remote',
           sprintName: `${trimmedSprint} · v${versionNumber}`,
-          sprintBadge: 'Live · 5 days',
+          sprintBadge: 'Live',
           sprintSummary: `Sprint: ${trimmedSprint} · v${versionNumber} · 0 submissions · 0 verified`,
           submissionsCount: 0,
           verifiedCount: 0,
@@ -1699,6 +2280,15 @@ export function EmployerDashboard() {
           const updated = [newJob, ...prev.filter((j) => j.id !== jobId)];
           writeEmployerPostedJobs(activeEmployerId, updated);
           return updated;
+        });
+        publishEmployerJobToAdmin({
+          id: newJob.id,
+          employerId: employerKey,
+          title: newJob.title,
+          roleTrack: newJob.sprintName || newJob.workType || 'General',
+          status: 'published',
+          submissionCount: newJob.submissionsCount,
+          createdAt: new Date().toISOString(),
         });
         clearEmployerSprintDraft(activeEmployerId);
         setSavedDraft(null);
@@ -1716,10 +2306,10 @@ export function EmployerDashboard() {
           title: trimmedTitle,
           company: resolvedCompany || 'Employer Workspace',
           location: resolvedLocation || 'Remote',
-          compensation: resolvedComp || 'Competitive',
+          compensation: resolvedComp,
           workType: workType.trim() || 'Remote',
           sprintName: trimmedSprint,
-          sprintBadge: 'Live · 5 days',
+          sprintBadge: 'Live',
           sprintSummary: `Sprint: ${trimmedSprint} · 0 submissions · 0 verified`,
           submissionsCount: 0,
           verifiedCount: 0,
@@ -1731,6 +2321,15 @@ export function EmployerDashboard() {
           const updated = [newJob, ...prev.filter((j) => j.id !== jobId)];
           writeEmployerPostedJobs(activeEmployerId, updated);
           return updated;
+        });
+        publishEmployerJobToAdmin({
+          id: newJob.id,
+          employerId: employerKey,
+          title: newJob.title,
+          roleTrack: newJob.sprintName || newJob.workType || 'General',
+          status: 'published',
+          submissionCount: newJob.submissionsCount,
+          createdAt: new Date().toISOString(),
         });
         clearEmployerSprintDraft(activeEmployerId);
         setSavedDraft(null);
@@ -1774,7 +2373,30 @@ export function EmployerDashboard() {
     return jobsError;
   }, [jobsError]);
 
-  const activeDossierCandidate = selectedCandidate ?? vettedCandidates[0] ?? null;
+  const activeDossierCandidate = useMemo(() => {
+    if (sharedParams.reportId) {
+      const target = normalizeId(sharedParams.reportId);
+      const matched = mergedCandidates.find(
+        (c) =>
+          normalizeId(c.id) === target || normalizeId(c.reportId) === target,
+      );
+      if (matched) return matched;
+    }
+    if (selectedCandidate) {
+      return (
+        mergedCandidates.find(
+          (c) =>
+            normalizeId(c.id) === normalizeId(selectedCandidate.id) ||
+            (c.reportId &&
+              selectedCandidate.reportId &&
+              normalizeId(c.reportId) ===
+                normalizeId(selectedCandidate.reportId)),
+        ) ?? selectedCandidate
+      );
+    }
+    return mergedCandidates[0] ?? null;
+  }, [mergedCandidates, selectedCandidate, sharedParams.reportId]);
+
   const formattedDraftTime = formatDraftTimestamp(savedDraft?.savedAt);
 
   const showMobilePostRoleButton =
@@ -2032,10 +2654,27 @@ export function EmployerDashboard() {
         <button
           type="button"
           onClick={() => {
-            persistEmployerProfileRecord(activeEmployerId, {
-              contactName: hiringLead.trim() || 'Hiring Lead',
-              email: workEmail.trim(),
-              companyName: profileCompanyName.trim() || 'Employer Workspace',
+            const normalizedId =
+              activeEmployerId.trim().toLowerCase() ||
+              workEmail.trim().toLowerCase() ||
+              'default-employer';
+            const normalizedCompany =
+              profileCompanyName.trim() || 'Employer Workspace';
+            const normalizedLead = hiringLead.trim() || 'Hiring Lead';
+            const normalizedEmail = workEmail.trim();
+
+            persistEmployerProfileRecord(normalizedId, {
+              contactName: normalizedLead,
+              email: normalizedEmail,
+              companyName: normalizedCompany,
+            });
+            publishEmployerProfileToAdmin({
+              id: normalizedId,
+              companyName: normalizedCompany,
+              contactName: normalizedLead,
+              email: normalizedEmail,
+              verificationStatus: 'pending',
+              updatedAt: new Date().toISOString(),
             });
             if (profileCompanyName.trim()) {
               setCompanyName(profileCompanyName.trim());
@@ -2058,15 +2697,15 @@ export function EmployerDashboard() {
 
   return (
     <div className="min-h-screen bg-[#F4F8F7] text-[#0F172A]">
-      {/* Sticky/Fixed Desktop Sidebar */}
-      <aside className="hidden border-r border-slate-200/80 bg-white lg:fixed lg:inset-y-0 lg:left-0 lg:z-40 lg:flex lg:w-52 lg:flex-col">
-        <div className="flex h-16 shrink-0 items-center border-b border-slate-100 px-5">
-          <BrandLogo to="/" />
+      <aside className="hidden border-r border-slate-200/80 bg-white lg:fixed lg:inset-y-0 lg:left-0 lg:z-40 lg:flex lg:w-72 lg:flex-col">
+        <div className="flex h-16 shrink-0 items-center overflow-hidden border-b border-slate-100 px-4">
+          <div className="pointer-events-none min-w-0 select-none">
+            <BrandLogo compact />
+          </div>
         </div>
         {sidebarBody}
       </aside>
 
-      {/* Mobile Slide-Over Navigation Drawer */}
       {mobileNavOpen && (
         <div
           className="fixed inset-0 z-50 flex lg:hidden"
@@ -2081,13 +2720,15 @@ export function EmployerDashboard() {
             className="fixed inset-0 bg-slate-900/40 backdrop-blur-[1px]"
           />
           <aside className="relative z-10 flex h-full w-72 max-w-[82vw] flex-col bg-white shadow-xl">
-            <div className="flex h-16 shrink-0 items-center justify-between border-b border-slate-100 px-5">
-              <BrandLogo to="/" />
+            <div className="flex h-16 shrink-0 items-center justify-between gap-2 overflow-hidden border-b border-slate-100 px-4">
+              <div className="pointer-events-none min-w-0 select-none">
+                <BrandLogo compact />
+              </div>
               <button
                 type="button"
                 aria-label="Close navigation menu"
                 onClick={() => setMobileNavOpen(false)}
-                className="rounded-lg p-1.5 text-slate-600 hover:bg-slate-100"
+                className="shrink-0 rounded-lg p-1.5 text-slate-600 hover:bg-slate-100"
               >
                 <X className="h-5 w-5" />
               </button>
@@ -2097,11 +2738,9 @@ export function EmployerDashboard() {
         </div>
       )}
 
-      {/* Main Content */}
-      <div className="flex min-h-screen min-w-0 flex-1 flex-col lg:pl-52">
-        {/* Mobile Sticky Hamburger Header */}
-        <header className="sticky top-0 z-30 flex h-16 items-center justify-between gap-3 border-b border-slate-200/80 bg-[#F4F8F7]/95 px-4 backdrop-blur lg:hidden">
-          <div className="flex min-w-0 items-center gap-2.5">
+      <div className="flex min-h-screen min-w-0 flex-1 flex-col lg:pl-72">
+        <header className="sticky top-0 z-30 flex h-16 items-center justify-between gap-2 border-b border-slate-200/80 bg-[#F4F8F7]/95 px-3 backdrop-blur sm:px-4 lg:hidden">
+          <div className="flex min-w-0 flex-1 items-center gap-2 overflow-hidden">
             <button
               type="button"
               aria-label="Open navigation menu"
@@ -2111,7 +2750,9 @@ export function EmployerDashboard() {
             >
               <Menu className="h-4 w-4" />
             </button>
-            <BrandLogo to="/" />
+            <div className="pointer-events-none min-w-0 select-none">
+              <BrandLogo compact />
+            </div>
           </div>
           {showMobilePostRoleButton && (
             <button
@@ -2181,12 +2822,12 @@ export function EmployerDashboard() {
                     Vetted candidates
                   </p>
                   <p className="mt-1.5 text-2xl font-bold text-[#2B46A8]">
-                    {vettedCandidates.length}
+                    {mergedCandidates.length}
                   </p>
                   <p className="mt-1 text-[10px] text-slate-400">
-                    {vettedCandidates.length === 0
+                    {mergedCandidates.length === 0
                       ? 'No candidate submissions yet'
-                      : 'Verified workspace submissions'}
+                      : 'Verified workspace & shared reports'}
                   </p>
                 </div>
 
@@ -2198,7 +2839,7 @@ export function EmployerDashboard() {
                     {medianScoreLabel}
                   </p>
                   <p className="mt-1 text-[10px] text-slate-400">
-                    {vettedCandidates.some((c) => c.reportPublished)
+                    {mergedCandidates.some((c) => c.reportPublished)
                       ? 'Median across published reports'
                       : 'Appears once sprints are published'}
                   </p>
@@ -2212,7 +2853,7 @@ export function EmployerDashboard() {
                     {avgDurationLabel}
                   </p>
                   <p className="mt-1 text-[10px] text-slate-400">
-                    {vettedCandidates.length > 0
+                    {mergedCandidates.length > 0
                       ? 'Recorded in workspace session'
                       : 'No completed sprints recorded'}
                   </p>
@@ -2263,7 +2904,7 @@ export function EmployerDashboard() {
                         >
                           <div className="flex flex-wrap items-center justify-between gap-2 text-[10px]">
                             <span className="rounded-full bg-[#DCECE9] px-2 py-0.5 font-semibold text-[#0B7B71]">
-                              {job.sprintBadge}
+                              {stripFiveDaySuffix(job.sprintBadge)}
                             </span>
                             <span className="font-semibold text-[#1F53C4]">
                               {job.submissionsCount} submissions
@@ -2421,7 +3062,7 @@ export function EmployerDashboard() {
             </>
           )}
 
-          {/* 2. POSTED JOBS & SPRINTS + ROLE APPLICANTS */}
+          {/* 2. POSTED JOBS & SPRINTS */}
           {activeNav === 'posted-jobs' && !selectedJobForApplicants && (
             <>
               <div className="flex flex-wrap items-center justify-between gap-3">
@@ -2588,7 +3229,7 @@ export function EmployerDashboard() {
                     )}
 
                     {filteredPostedJobs.map((job) => {
-                      const binding = readEmployerTaskBindings()[job.id];
+                      const binding = taskBindingsByJobId[job.id];
                       return (
                         <div
                           key={job.id}
@@ -2605,7 +3246,7 @@ export function EmployerDashboard() {
                                     : 'bg-[#E2E8F0] text-slate-600'
                                 }`}
                               >
-                                {job.sprintBadge}
+                                {stripFiveDaySuffix(job.sprintBadge)}
                               </span>
                               {job.compensation && (
                                 <span className="font-semibold text-[#1F53C4]">
@@ -2637,7 +3278,7 @@ export function EmployerDashboard() {
                                   type="button"
                                   onClick={() => {
                                     const currentBinding =
-                                      readEmployerTaskBindings()[job.id];
+                                      taskBindingsByJobId[job.id];
                                     setEditingJobId(job.id);
                                     setJobTitle(job.title);
                                     setCompanyName(job.company);
@@ -2726,11 +3367,11 @@ export function EmployerDashboard() {
                               </>
                             ) : (
                               <>
-                                {vettedCandidates[0] && (
+                                {mergedCandidates[0] && (
                                   <button
                                     type="button"
                                     onClick={() =>
-                                      handleOpenDossier(vettedCandidates[0])
+                                      handleOpenDossier(mergedCandidates[0])
                                     }
                                     className="rounded-lg bg-[#E8ECFA] px-3 py-1.5 text-[11px] font-semibold text-[#1F53C4] hover:bg-[#DCE3F8]"
                                   >
@@ -2777,13 +3418,13 @@ export function EmployerDashboard() {
                   {selectedJobForApplicants.location}
                 </p>
 
-                {vettedCandidates.length === 0 ? (
+                {mergedCandidates.length === 0 ? (
                   <div className="mt-4 rounded-lg border border-dashed border-slate-200 bg-[#F8FAFC] p-6 text-center text-xs text-slate-500">
                     No applicants have submitted this sprint yet.
                   </div>
                 ) : (
                   <div className="mt-4 space-y-2.5">
-                    {vettedCandidates.map((cand) => (
+                    {mergedCandidates.map((cand) => (
                       <div
                         key={cand.id}
                         className="flex flex-wrap items-center justify-between gap-3 rounded-lg bg-[#F8FAFC] p-3.5"
@@ -2861,7 +3502,10 @@ export function EmployerDashboard() {
                   </div>
                   <div>
                     <label className="block text-[11px] font-medium text-slate-600">
-                      Compensation range
+                      Compensation range{' '}
+                      <span className="font-normal text-slate-400">
+                        (Optional)
+                      </span>
                     </label>
                     <input
                       type="text"
@@ -3348,19 +3992,19 @@ export function EmployerDashboard() {
                       </div>
 
                       <div className="flex w-full shrink-0 flex-wrap items-center gap-2 md:w-auto md:flex-nowrap">
-                        {vettedCandidates.length > 0 && (
+                        {mergedCandidates.length > 0 && (
                           <select
                             aria-label="Select candidate dossier"
                             value={activeDossierCandidate.id}
                             onChange={(e) => {
-                              const next = vettedCandidates.find(
+                              const next = mergedCandidates.find(
                                 (c) => c.id === e.target.value,
                               );
                               if (next) handleOpenDossier(next);
                             }}
                             className="min-h-10 w-full truncate rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-[#0F172A] md:w-64"
                           >
-                            {vettedCandidates.map((cand) => (
+                            {mergedCandidates.map((cand) => (
                               <option key={cand.id} value={cand.id}>
                                 {cand.code} — {cand.roleTitle}
                               </option>
@@ -3654,11 +4298,38 @@ export function EmployerDashboard() {
                   </div>
                   <button
                     type="button"
-                    onClick={() =>
+                    onClick={() => {
+                      const first = shortlistedRows[0];
+                      const employerKey =
+                        activeEmployerId.trim().toLowerCase() ||
+                        'default-employer';
+                      const payload = {
+                        id: first.id,
+                        submissionId: first.submissionId,
+                        candidateId: first.candidateId,
+                        candidateEmail: first.candidateEmail,
+                        candidateName: first.code,
+                        employerId: employerKey,
+                        jobId:
+                          first.jobId ||
+                          allPostedJobs[0]?.id ||
+                          'unassigned-job',
+                        stage: 'interview' as ShortlistStage,
+                        updatedAt: new Date().toISOString(),
+                      };
+                      upsertShortlistRecord('employer', payload);
+                      publishShortlistedCandidateToAdmin(payload);
+                      syncEmployerShortlistToCandidateSnapshot({
+                        submissionId: payload.submissionId,
+                        candidateId: payload.candidateId,
+                        candidateEmail: payload.candidateEmail,
+                        jobId: payload.jobId,
+                        updatedAt: payload.updatedAt,
+                      });
                       setBannerMessage(
-                        `Sent calendar invite to ${shortlistedRows[0].code}.`,
-                      )
-                    }
+                        `Sent calendar invite to ${first.code}.`,
+                      );
+                    }}
                     className="rounded-lg bg-[#0B7B71] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[#09645C]"
                   >
                     Send Invite
@@ -3754,81 +4425,104 @@ export function EmployerDashboard() {
                   </div>
                 ) : (
                   <div className="space-y-2.5">
-                    {filteredShortlisted.map((row) => (
-                      <div
-                        key={row.id}
-                        className="flex flex-wrap items-center justify-between gap-3 rounded-lg bg-[#F8FAFC] p-3.5"
-                      >
-                        <div className="min-w-0 flex-1">
-                          <div className="flex flex-wrap items-center gap-2 text-[10px]">
-                            <span className="rounded-full bg-[#0B7B71] px-2 py-0.5 font-bold text-white">
-                              {row.score}
-                            </span>
-                            <span className="rounded-full bg-[#DCECE9] px-2 py-0.5 font-semibold text-[#0B7B71]">
-                              {row.statusPill}
-                            </span>
-                            <span className="text-slate-500">
-                              {row.metaLine}
-                            </span>
+                    {filteredShortlisted.map((row) => {
+                      const matchedCandidate = mergedCandidates.find(
+                        (c) => c.id === row.id,
+                      );
+                      return (
+                        <div
+                          key={row.id}
+                          className="flex flex-wrap items-center justify-between gap-3 rounded-lg bg-[#F8FAFC] p-3.5"
+                        >
+                          <div className="min-w-0 flex-1">
+                            <div className="flex flex-wrap items-center gap-2 text-[10px]">
+                              <span className="rounded-full bg-[#0B7B71] px-2 py-0.5 font-bold text-white">
+                                {row.score}
+                              </span>
+                              <span className="rounded-full bg-[#DCECE9] px-2 py-0.5 font-semibold text-[#0B7B71]">
+                                {row.statusPill}
+                              </span>
+                              <span className="text-slate-500">
+                                {row.metaLine}
+                              </span>
+                            </div>
+
+                            <h3 className="mt-1 truncate text-xs font-bold text-[#0F172A]">
+                              {row.code}
+                            </h3>
+                            <p className="truncate text-[10px] text-slate-500">
+                              {row.roleLine}{' '}
+                              {row.scheduleLine && (
+                                <span className="font-semibold text-[#1F53C4]">
+                                  {row.scheduleLine}
+                                </span>
+                              )}
+                            </p>
                           </div>
 
-                          <h3 className="mt-1 truncate text-xs font-bold text-[#0F172A]">
-                            {row.code}
-                          </h3>
-                          <p className="truncate text-[10px] text-slate-500">
-                            {row.roleLine}{' '}
-                            {row.scheduleLine && (
-                              <span className="font-semibold text-[#1F53C4]">
-                                {row.scheduleLine}
-                              </span>
-                            )}
-                          </p>
-                        </div>
-
-                        <div className="flex flex-wrap items-center gap-2">
-                          <button
-                            type="button"
-                            onClick={() => {
-                              if (row.primaryAction === 'Confirm availability') {
-                                setShortlistedRows((prev) =>
-                                  prev.map((item) =>
-                                    item.id === row.id
-                                      ? {
-                                          ...item,
-                                          statusPill: 'Availability confirmed',
-                                          primaryAction: 'Send invite',
-                                          primaryTone: 'blue',
-                                        }
-                                      : item,
-                                  ),
-                                );
-                              }
-                              setBannerMessage(
-                                `${row.primaryAction} triggered for ${row.code}.`,
-                              );
-                            }}
-                            className={`rounded-lg px-3 py-1.5 text-[11px] font-semibold ${
-                              row.primaryTone === 'blue'
-                                ? 'bg-[#2B46A8] text-white hover:bg-[#22388A]'
-                                : 'bg-[#DCECE9] text-[#0B7B71] hover:bg-[#CBE3DF]'
-                            }`}
-                          >
-                            {row.primaryAction}
-                          </button>
-                          {vettedCandidates[0] && (
+                          <div className="flex flex-wrap items-center gap-2">
                             <button
                               type="button"
-                              onClick={() =>
-                                handleOpenDossier(vettedCandidates[0])
-                              }
-                              className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-[11px] font-semibold text-slate-700 hover:bg-slate-50"
+                              onClick={() => {
+                                const employerKey =
+                                  activeEmployerId.trim().toLowerCase() ||
+                                  'default-employer';
+                                const nextStage: ShortlistStage =
+                                  row.primaryAction === 'Confirm availability'
+                                    ? 'reviewing'
+                                    : 'interview';
+                                const payload = {
+                                  id: row.id,
+                                  submissionId: row.submissionId,
+                                  candidateId: row.candidateId,
+                                  candidateEmail: row.candidateEmail,
+                                  candidateName: row.code,
+                                  employerId: employerKey,
+                                  jobId:
+                                    row.jobId ||
+                                    allPostedJobs[0]?.id ||
+                                    'unassigned-job',
+                                  stage: nextStage,
+                                  updatedAt: new Date().toISOString(),
+                                };
+                                upsertShortlistRecord('employer', payload);
+                                publishShortlistedCandidateToAdmin(payload);
+                                syncEmployerShortlistToCandidateSnapshot({
+                                  submissionId: payload.submissionId,
+                                  candidateId: payload.candidateId,
+                                  candidateEmail: payload.candidateEmail,
+                                  jobId: payload.jobId,
+                                  updatedAt: payload.updatedAt,
+                                });
+                                setBannerMessage(
+                                  `${row.primaryAction} triggered for ${row.code}.`,
+                                );
+                              }}
+                              className={`rounded-lg px-3 py-1.5 text-[11px] font-semibold ${
+                                row.primaryTone === 'blue'
+                                  ? 'bg-[#2B46A8] text-white hover:bg-[#22388A]'
+                                  : 'bg-[#DCECE9] text-[#0B7B71] hover:bg-[#CBE3DF]'
+                              }`}
                             >
-                              View dossier
+                              {row.primaryAction}
                             </button>
-                          )}
+                            {(matchedCandidate ?? mergedCandidates[0]) && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  handleOpenDossier(
+                                    matchedCandidate ?? mergedCandidates[0],
+                                  )
+                                }
+                                className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-[11px] font-semibold text-slate-700 hover:bg-slate-50"
+                              >
+                                View dossier
+                              </button>
+                            )}
+                          </div>
                         </div>
-                      </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 )}
               </section>
@@ -3872,14 +4566,12 @@ export function EmployerDashboard() {
                 </button>
               </section>
 
-              {/* Mobile-only order: Company & team settings -> Default vetting standards -> Active job openings */}
               <div className="space-y-4 lg:hidden">
                 {companyTeamSettingsCard}
                 {defaultVettingStandardsCard}
                 {activeJobOpeningsCard}
               </div>
 
-              {/* Desktop layout: unchanged */}
               <div className="hidden grid-cols-1 gap-4 lg:grid lg:grid-cols-12">
                 <div className="min-w-0 space-y-4 lg:col-span-7">
                   {activeJobOpeningsCard}

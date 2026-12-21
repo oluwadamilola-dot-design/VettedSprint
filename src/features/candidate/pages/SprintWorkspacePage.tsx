@@ -20,6 +20,7 @@ import {
 } from 'lucide-react';
 import { BrandLogo } from '../../../components/BrandLogo';
 import { submissionsApi } from '../../../api/submissionsApi';
+import { syncSprintSubmissionToAdmin } from '../../../services/candidateAdminSync';
 import {
   createDefaultUxCanvas,
   DEFAULT_UX_SCREENS,
@@ -69,11 +70,66 @@ interface CodeRunResult {
   checksTotal: number;
 }
 
+interface ResolvedCandidateIdentity {
+  candidateId?: string;
+  candidateName?: string;
+  candidateEmail?: string;
+}
+
 const DEFAULT_BACKEND_FILES: SubmittedFileSnapshot[] = [
   { name: 'rateLimiter.ts', language: 'typescript', content: '' },
   { name: 'rateLimiter.test.ts', language: 'typescript', content: '' },
   { name: 'notes.md', language: 'markdown', content: '' },
 ];
+
+function resolveCandidateIdentity(): ResolvedCandidateIdentity {
+  if (typeof window === 'undefined') return {};
+  const keys = [
+    'vettedsprint_auth',
+    'vettedsprint_session',
+    'vettedsprint_user',
+    'vettedsprint_candidate_profile',
+  ];
+
+  for (const key of keys) {
+    try {
+      const raw =
+        window.localStorage.getItem(key) ||
+        window.sessionStorage.getItem(key);
+      if (!raw) continue;
+      const parsed = JSON.parse(raw) as Record<string, unknown>;
+      const nested =
+        parsed.user && typeof parsed.user === 'object'
+          ? (parsed.user as Record<string, unknown>)
+          : parsed;
+
+      const candidateId =
+        (typeof nested.candidateId === 'string' && nested.candidateId.trim()) ||
+        (typeof parsed.candidateId === 'string' && parsed.candidateId.trim()) ||
+        (typeof nested.id === 'string' && nested.id.trim()) ||
+        undefined;
+
+      const candidateName =
+        (typeof nested.name === 'string' && nested.name.trim()) ||
+        (typeof nested.fullName === 'string' && nested.fullName.trim()) ||
+        (typeof parsed.name === 'string' && parsed.name.trim()) ||
+        undefined;
+
+      const candidateEmail =
+        (typeof nested.email === 'string' && nested.email.trim()) ||
+        (typeof parsed.email === 'string' && parsed.email.trim()) ||
+        undefined;
+
+      if (candidateId || candidateName || candidateEmail) {
+        return { candidateId, candidateName, candidateEmail };
+      }
+    } catch {
+      // ignore malformed auth/session storage entries
+    }
+  }
+
+  return {};
+}
 
 function isGenericDeliverableStub(content: string): boolean {
   const trimmed = content.trim();
@@ -788,6 +844,7 @@ export function SprintWorkspacePage() {
       setIsSubmitting(true);
 
       const timestamp = Date.now();
+      const submittedAt = new Date().toISOString();
       const normalizedCanvas = normalizeUxCanvas(uxCanvas);
       const syncedId = await syncDraftToBackend();
 
@@ -806,21 +863,55 @@ export function SprintWorkspacePage() {
         }
       }
 
+      const trimmedExplanation = approachExplanation.trim();
+      const identity = resolveCandidateIdentity();
+
       const saved = writeCompletedSprintSubmission({
         submissionId: finalizedSubmissionId,
         sprintId,
         reportId,
         roleTitle,
         trackLabel,
-        submittedAt: new Date().toISOString(),
+        submittedAt,
         elapsedSeconds,
         completedDeliverables: completedDeliverablesCount,
         totalDeliverables: deliverables.length,
         files,
-        approachExplanation: approachExplanation.trim(),
-        notes: approachExplanation.trim(),
+        approachExplanation: trimmedExplanation,
+        notes: trimmedExplanation,
         uxCanvas: normalizedCanvas,
       });
+
+      try {
+        syncSprintSubmissionToAdmin({
+          submissionId: finalizedSubmissionId,
+          sprintId,
+          jobId: resolvedTaskIds.taskId || sprintId,
+          candidateId: identity.candidateId,
+          candidateName: identity.candidateName,
+          candidateEmail: identity.candidateEmail,
+          roleTitle,
+          companyName,
+          trackLabel,
+          submittedAt,
+          elapsedSeconds,
+          completedDeliverables: completedDeliverablesCount,
+          totalDeliverables: deliverables.length,
+          approachExplanation: trimmedExplanation,
+          notes: trimmedExplanation,
+          files: files.map((file) => ({
+            name: file.name,
+            path: file.name,
+          })),
+          profile: {
+            email: identity.candidateEmail,
+            location: locationText || undefined,
+            roleTrack: trackLabel,
+          },
+        });
+      } catch (err) {
+        console.warn('[workspace] syncSprintSubmissionToAdmin failed:', err);
+      }
 
       hasDirtyChangesRef.current = false;
       const resolvedReportId = saved?.reportId ?? reportId;
@@ -856,12 +947,15 @@ export function SprintWorkspacePage() {
       existingDraft,
       sprintId,
       roleTitle,
+      companyName,
+      locationText,
       trackLabel,
       elapsedSeconds,
       completedDeliverablesCount,
       deliverables.length,
       files,
       approachExplanation,
+      resolvedTaskIds.taskId,
       navigate,
     ],
   );

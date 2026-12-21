@@ -21,6 +21,20 @@ import {
 import { BrandLogo } from '../../../components/BrandLogo';
 import { submissionsApi } from '../../../api/submissionsApi';
 import { tasksApi, type TaskRecord } from '../../../api/tasksApi';
+import {
+  CANDIDATE_ADMIN_STORAGE_KEY,
+  CANDIDATE_SYNC_EVENT,
+  getReleasedResultForCandidate,
+  subscribeCandidateAdminSnapshot,
+  upsertCandidateApplication,
+  upsertCandidateSubmission,
+  type CandidateReleasedResultSync,
+} from '../../../services/candidateAdminSync';
+import {
+  readCandidateShortlists,
+  subscribeShortlists,
+  type ShortlistSyncRecord,
+} from '../../../services/shortlistSync';
 import { mergeCandidateSubmissions } from '../../../utils/mergeCandidateSubmissions';
 import {
   getRemoteTaskId,
@@ -76,6 +90,79 @@ function normalizeFingerprintList(items?: string[]): string[] {
     .map((item) => normalizeFingerprintText(item))
     .filter(Boolean)
     .sort();
+}
+
+export function getStarterDeliverableName(params: {
+  explicitFilename?: string;
+  employer?: string;
+  roleTitle?: string;
+  trackLabel?: string;
+  taskTitle?: string;
+}): string {
+  const explicit = params.explicitFilename?.trim();
+  if (
+    explicit &&
+    !/^deliverable_\d+\.md$/i.test(explicit) &&
+    !/^app\.jsx$/i.test(explicit)
+  ) {
+    return explicit;
+  }
+
+  const slugify = (value?: string) =>
+    (value ?? '')
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '_')
+      .replace(/^_|_$/g, '');
+
+  const employerSlug = slugify(params.employer?.split(/[·,|/]/)[0]);
+  const roleSlug = slugify(params.roleTitle);
+  const taskSlug = slugify(params.taskTitle);
+  const prefix =
+    [employerSlug, roleSlug || taskSlug].filter(Boolean).join('_') ||
+    'sprint_deliverable';
+
+  const haystack = `${params.employer ?? ''} ${params.roleTitle ?? ''} ${params.trackLabel ?? ''} ${params.taskTitle ?? ''}`
+    .toLowerCase();
+
+  if (
+    haystack.includes('feedback') &&
+    (haystack.includes('tsx') ||
+      haystack.includes('typescript') ||
+      haystack.includes('react') ||
+      haystack.includes('frontend'))
+  ) {
+    return `${prefix}_feedback.tsx`;
+  }
+  if (
+    haystack.includes('frontend') ||
+    haystack.includes('react') ||
+    haystack.includes('ui')
+  ) {
+    return `${prefix}_App.jsx`;
+  }
+  if (
+    haystack.includes('fullstack') ||
+    haystack.includes('typescript') ||
+    haystack.includes('next')
+  ) {
+    return `${prefix}_page.tsx`;
+  }
+  if (
+    haystack.includes('backend') ||
+    haystack.includes('api') ||
+    haystack.includes('node')
+  ) {
+    return `${prefix}_server.ts`;
+  }
+  if (
+    haystack.includes('python') ||
+    haystack.includes('data') ||
+    haystack.includes('ml')
+  ) {
+    return `${prefix}_solution.py`;
+  }
+
+  return `${prefix}.md`;
 }
 
 export function buildJobSprintFingerprintPayload(job: JobOpeningItem): string {
@@ -388,44 +475,64 @@ function setStartedSprint(sprintId: string, sprintFingerprint?: string): void {
 
 function buildFeedbackReportFromSubmission(
   record: SprintSubmissionRecord,
+  syncedAdminResult?: CandidateReleasedResultSync | null,
 ): FeedbackReportRecord {
   const published = record.publishedReport;
   const overallScore =
-    typeof published?.overallScore === 'number'
-      ? Math.max(0, Math.min(100, Math.round(published.overallScore)))
-      : 0;
+    typeof syncedAdminResult?.score100 === 'number'
+      ? Math.max(0, Math.min(100, Math.round(syncedAdminResult.score100)))
+      : typeof published?.overallScore === 'number'
+        ? Math.max(0, Math.min(100, Math.round(published.overallScore)))
+        : 0;
   const durationLabel = formatDurationMinutes(record.elapsedSeconds);
   const submittedDate = new Date(record.submittedAt).toLocaleDateString();
 
   const criteria: CriterionScore[] =
-    published?.criteria && published.criteria.length > 0
-      ? published.criteria.map((c) => ({
-          label: c.label,
-          weight: c.weight,
-          score: c.score,
-          maxScore: c.maxScore || 100,
-          note: c.note,
-          barColor: c.barColor ?? (c.score >= 85 ? 'teal' : 'blue'),
-        }))
-      : [
-          {
-            label: 'Overall Admin Score',
-            weight: '100%',
-            score: overallScore,
+    syncedAdminResult?.criteriaBreakdown &&
+    syncedAdminResult.criteriaBreakdown.length > 0
+      ? syncedAdminResult.criteriaBreakdown.map((c) => {
+          const score100 = Math.round((c.score / 4) * 100);
+          return {
+            label: c.criterionName,
+            weight: `${c.weight}%`,
+            score: score100,
             maxScore: 100,
-            note:
-              published?.reviewerNote?.trim() ||
-              'Graded and published by admin.',
-            barColor: overallScore >= 85 ? 'teal' : 'blue',
-          },
-        ];
+            note: c.notes || `Assessor level ${c.score}/4`,
+            barColor: score100 >= 85 ? 'teal' : 'blue',
+          };
+        })
+      : published?.criteria && published.criteria.length > 0
+        ? published.criteria.map((c) => ({
+            label: c.label,
+            weight: c.weight,
+            score: c.score,
+            maxScore: c.maxScore || 100,
+            note: c.note,
+            barColor: c.barColor ?? (c.score >= 85 ? 'teal' : 'blue'),
+          }))
+        : [
+            {
+              label: 'Overall Admin Score',
+              weight: '100%',
+              score: overallScore,
+              maxScore: 100,
+              note:
+                syncedAdminResult?.reportSummary?.trim() ||
+                published?.reviewerNote?.trim() ||
+                'Graded and published by admin.',
+              barColor: overallScore >= 85 ? 'teal' : 'blue',
+            },
+          ];
+
+  const reportId = record.reportId || record.submissionId;
 
   return {
-    id: record.reportId,
+    id: reportId,
     dropdownLabel: `${record.roleTitle} (${overallScore}/100)`,
     breadcrumbTrail: `Openings > ${record.roleTitle} > Submitted > Feedback Report`,
     overallScore,
     badgeText:
+      syncedAdminResult?.decision ||
       published?.badgeText?.trim() ||
       (overallScore >= 70 ? 'Admin-verified sprint' : 'Reviewed sprint'),
     title: `${record.roleTitle} — Assessment Report`,
@@ -433,6 +540,7 @@ function buildFeedbackReportFromSubmission(
     criteriaCountLabel: `${criteria.length} scored ${criteria.length === 1 ? 'criterion' : 'criteria'}`,
     criteria,
     strengths:
+      syncedAdminResult?.reportSummary?.trim() ||
       published?.strengths?.trim() ||
       'Reviewer strengths provided upon publication.',
     improvements:
@@ -451,6 +559,39 @@ function buildFeedbackReportFromSubmission(
   };
 }
 
+function normKey(value?: string | null): string {
+  return (value ?? '').trim().toLowerCase();
+}
+
+function getShortlistRoleTitle(
+  rec: ShortlistSyncRecord,
+  jobLookup?: Map<string, VersionedJobOpening>,
+): string {
+  const job =
+    jobLookup?.get(normKey(rec.jobId)) ||
+    (rec.sprintId ? jobLookup?.get(normKey(rec.sprintId)) : undefined);
+  return rec.roleTitle || job?.title || rec.jobId || 'Role opening';
+}
+
+function getShortlistCompanyName(
+  rec: ShortlistSyncRecord,
+  jobLookup?: Map<string, VersionedJobOpening>,
+): string {
+  const recExtra = rec as ShortlistSyncRecord & {
+    companyName?: string;
+    company?: string;
+  };
+  const job =
+    jobLookup?.get(normKey(rec.jobId)) ||
+    (rec.sprintId ? jobLookup?.get(normKey(rec.sprintId)) : undefined);
+  return (
+    recExtra.companyName ||
+    recExtra.company ||
+    job?.companyAndLocation ||
+    'Partner Employer'
+  );
+}
+
 export function CandidateDashboard() {
   const navigate = useNavigate();
   const location = useLocation();
@@ -460,29 +601,27 @@ export function CandidateDashboard() {
 
   const [employerJobsRevision, setEmployerJobsRevision] = useState(0);
   const [authRevision, setAuthRevision] = useState(0);
+  const [adminSyncRevision, setAdminSyncRevision] = useState(0);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
+  const [shortlistDrawerOpen, setShortlistDrawerOpen] = useState(false);
+  const [dismissedShortlistIds, setDismissedShortlistIds] = useState<string[]>(
+    [],
+  );
   const [submissions, setSubmissions] = useState<SprintSubmissionRecord[]>(() =>
     readAllSprintSubmissions(),
   );
   const [remoteTasks, setRemoteTasks] = useState<TaskRecord[]>([]);
   const [isSyncingSubmissions, setIsSyncingSubmissions] = useState(false);
-  const [submissionsSyncError, setSubmissionsSyncError] = useState<string | null>(
-    null,
-  );
 
   const syncSubmissionsFromBackend = useCallback(async () => {
     const localList = readAllSprintSubmissions();
     setIsSyncingSubmissions(true);
-    setSubmissionsSyncError(null);
 
     try {
       const remoteList = await submissionsApi.listOwn();
       setSubmissions(mergeCandidateSubmissions(localList, remoteList));
-    } catch (err) {
+    } catch {
       setSubmissions(localList);
-      setSubmissionsSyncError(
-        err instanceof Error ? err.message : 'Showing cached submissions.',
-      );
     } finally {
       setIsSyncingSubmissions(false);
     }
@@ -508,6 +647,7 @@ export function CandidateDashboard() {
 
     const refreshJobs = () => setEmployerJobsRevision((prev) => prev + 1);
     const refreshAuth = () => setAuthRevision((prev) => prev + 1);
+    const refreshAdminSync = () => setAdminSyncRevision((prev) => prev + 1);
     const refreshSubmissions = () => {
       setSubmissions(readAllSprintSubmissions());
       if (!cancelled) {
@@ -516,215 +656,39 @@ export function CandidateDashboard() {
     };
 
     void syncSubmissionsFromBackend();
+    const unsubAdmin = subscribeCandidateAdminSnapshot(refreshAdminSync);
+    const unsubShortlists = subscribeShortlists(refreshAdminSync);
 
-    window.addEventListener('storage', refreshJobs);
+    const onStorage = (event: StorageEvent) => {
+      if (!event.key || event.key === CANDIDATE_ADMIN_STORAGE_KEY) {
+        refreshAdminSync();
+      }
+      refreshJobs();
+      refreshSubmissions();
+      refreshAuth();
+    };
+
+    window.addEventListener('storage', onStorage);
     window.addEventListener('focus', refreshJobs);
     window.addEventListener('focus', refreshSubmissions);
+    window.addEventListener('focus', refreshAdminSync);
     window.addEventListener(EMPLOYER_JOBS_UPDATED_EVENT, refreshJobs);
-    window.addEventListener('storage', refreshSubmissions);
     window.addEventListener(SUBMISSIONS_UPDATED_EVENT, refreshSubmissions);
-    window.addEventListener('storage', refreshAuth);
+    window.addEventListener(CANDIDATE_SYNC_EVENT, refreshAdminSync);
 
     return () => {
       cancelled = true;
-      window.removeEventListener('storage', refreshJobs);
+      unsubAdmin();
+      unsubShortlists();
+      window.removeEventListener('storage', onStorage);
       window.removeEventListener('focus', refreshJobs);
       window.removeEventListener('focus', refreshSubmissions);
+      window.removeEventListener('focus', refreshAdminSync);
       window.removeEventListener(EMPLOYER_JOBS_UPDATED_EVENT, refreshJobs);
-      window.removeEventListener('storage', refreshSubmissions);
       window.removeEventListener(SUBMISSIONS_UPDATED_EVENT, refreshSubmissions);
-      window.removeEventListener('storage', refreshAuth);
+      window.removeEventListener(CANDIDATE_SYNC_EVENT, refreshAdminSync);
     };
   }, [syncSubmissionsFromBackend]);
-
-  const uniqueSubmissions = useMemo<SprintSubmissionRecord[]>(() => {
-    const byId = new Map<string, SprintSubmissionRecord>();
-    for (const sub of submissions) {
-      if (!sub || typeof sub !== 'object') continue;
-      const key = (sub.submissionId || sub.reportId || '').trim();
-      if (!key) continue;
-      if (!byId.has(key)) byId.set(key, sub);
-    }
-    return Array.from(byId.values()).sort((a, b) =>
-      (b.submittedAt || '').localeCompare(a.submittedAt || ''),
-    );
-  }, [submissions]);
-
-  const publishedSubmissions = useMemo(
-    () => uniqueSubmissions.filter(isSubmissionReportPublished),
-    [uniqueSubmissions],
-  );
-
-  const pendingReviewCount = Math.max(
-    0,
-    uniqueSubmissions.length - publishedSubmissions.length,
-  );
-
-  const allJobOpenings = useMemo<VersionedJobOpening[]>(
-    () =>
-      deduplicateOpenJobOpenings(
-        mergeEmployerTasks(mergeEmployerJobOpenings(JOB_OPENINGS), remoteTasks),
-      ),
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [employerJobsRevision, remoteTasks],
-  );
-
-  const [fingerprintsByJobId, setFingerprintsByJobId] = useState<
-    Record<string, string>
-  >({});
-
-  useEffect(() => {
-    let cancelled = false;
-    (async () => {
-      const pairs = await Promise.all(
-        allJobOpenings.map(
-          async (job) =>
-            [job.id, await computeJobSprintFingerprint(job)] as const,
-        ),
-      );
-      if (!cancelled) {
-        setFingerprintsByJobId(Object.fromEntries(pairs));
-      }
-    })();
-    return () => {
-      cancelled = true;
-    };
-  }, [allJobOpenings]);
-
-  const feedbackReportsMap = useMemo<Record<string, FeedbackReportRecord>>(() => {
-    const map: Record<string, FeedbackReportRecord> = {};
-    for (const sub of publishedSubmissions) {
-      const report = buildFeedbackReportFromSubmission(sub);
-      map[report.id] = report;
-      map[sub.submissionId] = report;
-    }
-    return map;
-  }, [publishedSubmissions]);
-
-  const reportList = useMemo<FeedbackReportRecord[]>(() => {
-    const unique = new Map<string, FeedbackReportRecord>();
-    for (const report of Object.values(feedbackReportsMap)) {
-      unique.set(report.id, report);
-    }
-    return Array.from(unique.values());
-  }, [feedbackReportsMap]);
-
-  const assessmentHistory = useMemo<AssessmentHistoryItem[]>(() => {
-    return uniqueSubmissions.map((sub) => {
-      const published = isSubmissionReportPublished(sub);
-      const score = sub.publishedReport?.overallScore ?? 0;
-      const isVerified = published && score >= 70;
-      return {
-        id: sub.submissionId,
-        reportId: sub.reportId,
-        title: sub.roleTitle,
-        versionAndDate: `Submitted ${new Date(sub.submittedAt).toLocaleDateString()}`,
-        track: sub.trackLabel,
-        timeSpent: formatDurationMinutes(sub.elapsedSeconds),
-        scoreLabel: published ? `${score}/100` : 'Pending',
-        scoreVariant: published
-          ? score >= 85
-            ? 'verified-teal'
-            : 'verified-blue'
-          : 'pending',
-        status: isVerified ? 'Verified' : 'In Review',
-        actionLabel: 'View feedback',
-        summary:
-          sub.approachExplanation ||
-          sub.notes ||
-          'Submitted via VettedSprint Workspace.',
-      };
-    });
-  }, [uniqueSubmissions]);
-
-  const verifiedMicroSprints = useMemo<VerifiedSprintItem[]>(() => {
-    return publishedSubmissions
-      .map((sub) => {
-        const score = sub.publishedReport?.overallScore ?? 0;
-        return {
-          id: sub.submissionId,
-          reportId: sub.reportId,
-          title: sub.roleTitle,
-          subtitle: `${sub.trackLabel} · ${formatDurationMinutes(sub.elapsedSeconds)}`,
-          scoreLabel: `${score}/100`,
-          badgeTone: (score >= 85 ? 'teal' : 'blue') as 'teal' | 'blue',
-        };
-      })
-      .filter((item) => Number.parseInt(item.scoreLabel, 10) >= 70);
-  }, [publishedSubmissions]);
-
-  const [submittedSprintIds, setSubmittedSprintIds] = useState<string[]>(() =>
-    getSubmittedSprintIds(),
-  );
-  const [activeSprintId, setActiveSprintId] = useState<string | null>(() =>
-    getStartedSprintId(),
-  );
-
-  const isActiveSprintSubmitted = useMemo(() => {
-    if (!activeSprintId) return false;
-    return submittedSprintIds.includes(activeSprintId);
-  }, [activeSprintId, submittedSprintIds]);
-
-  const hasStartedAssessment = Boolean(
-    activeSprintId && !isActiveSprintSubmitted,
-  );
-
-  const activeSprintOpening = useMemo(() => {
-    if (!hasStartedAssessment || !activeSprintId) return null;
-    return (
-      allJobOpenings.find((job) => job.sprintId === activeSprintId) ?? null
-    );
-  }, [hasStartedAssessment, activeSprintId, allJobOpenings]);
-
-  const assessmentItems = useMemo<AssessmentRowItem[]>(() => {
-    const rows: AssessmentRowItem[] = [];
-
-    if (activeSprintOpening && !isActiveSprintSubmitted) {
-      rows.push({
-        id: `active-${activeSprintOpening.sprintId}`,
-        sprintId: activeSprintOpening.sprintId,
-        reportId: '',
-        status: 'In Progress',
-        statusPillTone: 'mint',
-        categoryAndCompany: activeSprintOpening.companyAndLocation,
-        title: activeSprintOpening.sprintName,
-        metaLine: `${activeSprintOpening.title} · ${activeSprintOpening.trackLabel}`,
-        actionLabel: 'Resume sprint',
-        actionTone: 'teal',
-        submissionSummary: activeSprintOpening.description,
-      });
-    }
-
-    for (const sub of uniqueSubmissions) {
-      const published = isSubmissionReportPublished(sub);
-      const score = sub.publishedReport?.overallScore ?? 0;
-      const isVerified = published && score >= 70;
-      rows.push({
-        id: sub.submissionId,
-        sprintId: sub.sprintId,
-        reportId: sub.reportId,
-        status: isVerified ? 'Verified' : 'In Review',
-        statusPillTone: isVerified ? 'blue' : 'slate',
-        categoryAndCompany: sub.trackLabel,
-        scoreBadge: published ? `${score}/100` : undefined,
-        scoreBadgeTone: score >= 85 ? 'teal' : 'blue',
-        title: sub.roleTitle,
-        metaLine: `Submitted ${new Date(sub.submittedAt).toLocaleDateString()} · ${formatDurationMinutes(sub.elapsedSeconds)} · ${
-          published ? 'Published by admin' : 'Pending admin review'
-        }`,
-        actionLabel: 'View feedback',
-        actionTone: 'mint',
-        submissionSummary:
-          sub.approachExplanation ||
-          `${sub.completedDeliverables}/${sub.totalDeliverables} deliverables completed.`,
-        submittedAt: sub.submittedAt,
-        durationLabel: formatDurationMinutes(sub.elapsedSeconds),
-        deliverablesNote: `${sub.completedDeliverables}/${sub.totalDeliverables} deliverables`,
-      });
-    }
-
-    return rows;
-  }, [activeSprintOpening, isActiveSprintSubmitted, uniqueSubmissions]);
 
   const storedAuth = useMemo<StoredAuthRecord | null>(
     () => readStoredAuth(),
@@ -776,6 +740,382 @@ export function CandidateDashboard() {
       setProfileLocation(storedAuth.location);
     }
   }, [storedAuth]);
+
+  const syncedAdminResult = useMemo<CandidateReleasedResultSync | null>(
+    () => getReleasedResultForCandidate({ candidateId }),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [candidateId, adminSyncRevision],
+  );
+
+  const uniqueSubmissions = useMemo<SprintSubmissionRecord[]>(() => {
+    const byId = new Map<string, SprintSubmissionRecord>();
+
+    for (const sub of submissions) {
+      if (!sub || typeof sub !== 'object') continue;
+      const key = (
+        sub.submissionId ||
+        sub.reportId ||
+        sub.sprintId ||
+        ''
+      ).trim();
+      if (!key) continue;
+      const existing = byId.get(key);
+      byId.set(key, existing ? { ...existing, ...sub } : sub);
+    }
+
+    if (syncedAdminResult?.submissionId) {
+      const syncKey = syncedAdminResult.submissionId.trim();
+      const existing = byId.get(syncKey);
+      if (!existing) {
+        byId.set(syncKey, {
+          submissionId: syncKey,
+          sprintId: syncKey,
+          reportId: `report-${syncKey}`,
+          roleTitle: 'Sprint Assessment',
+          trackLabel: profileTrack || 'General',
+          submittedAt: syncedAdminResult.releasedAt || new Date().toISOString(),
+          elapsedSeconds: 0,
+          completedDeliverables: 1,
+          totalDeliverables: 1,
+          files: [],
+          reportStatus: 'published',
+          reportPublished: true,
+          publishedReport: {
+            overallScore: syncedAdminResult.score100,
+            badgeText: syncedAdminResult.decision,
+            reviewerNote: syncedAdminResult.reportSummary,
+            strengths: syncedAdminResult.reportSummary,
+          },
+        });
+      }
+    }
+
+    return Array.from(byId.values()).sort((a, b) =>
+      (b.submittedAt || '').localeCompare(a.submittedAt || ''),
+    );
+  }, [submissions, syncedAdminResult, profileTrack]);
+
+  const [submittedSprintIds, setSubmittedSprintIds] = useState<string[]>(() =>
+    getSubmittedSprintIds(),
+  );
+  const [activeSprintId, setActiveSprintId] = useState<string | null>(() =>
+    getStartedSprintId(),
+  );
+
+  const allJobOpenings = useMemo<VersionedJobOpening[]>(
+    () =>
+      deduplicateOpenJobOpenings(
+        mergeEmployerTasks(mergeEmployerJobOpenings(JOB_OPENINGS), remoteTasks),
+      ),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [employerJobsRevision, remoteTasks],
+  );
+
+  const jobLookup = useMemo(() => {
+    const map = new Map<string, VersionedJobOpening>();
+    for (const job of allJobOpenings) {
+      if (job.id) map.set(normKey(job.id), job);
+      if (job.sprintId) map.set(normKey(job.sprintId), job);
+    }
+    return map;
+  }, [allJobOpenings]);
+
+  // All shortlist records (used on the Assessments screen so they are not removed by dismiss)
+  const allShortlistRecords = useMemo<ShortlistSyncRecord[]>(() => {
+    return readCandidateShortlists({
+      candidateId,
+      candidateEmail: profileEmail || storedAuth?.email,
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    candidateId,
+    profileEmail,
+    storedAuth?.email,
+    uniqueSubmissions,
+    allJobOpenings,
+    activeSprintId,
+    adminSyncRevision,
+  ]);
+
+  // Top banner shortlist records (can be dismissed with the top Dismiss button)
+  const shortlistRecords = useMemo<ShortlistSyncRecord[]>(() => {
+    const dismissed = new Set(dismissedShortlistIds);
+    return allShortlistRecords.filter((rec) => !dismissed.has(rec.id));
+  }, [allShortlistRecords, dismissedShortlistIds]);
+
+  const dismissShortlistRecord = useCallback((id: string) => {
+    setDismissedShortlistIds((prev) =>
+      prev.includes(id) ? prev : [...prev, id],
+    );
+  }, []);
+
+  const dismissAllShortlists = useCallback(() => {
+    setDismissedShortlistIds((prev) => {
+      const next = new Set(prev);
+      for (const rec of shortlistRecords) next.add(rec.id);
+      return Array.from(next);
+    });
+    setShortlistDrawerOpen(false);
+  }, [shortlistRecords]);
+
+  const shortlistByKey = useMemo(() => {
+    const map = new Map<string, ShortlistSyncRecord>();
+    for (const rec of allShortlistRecords) {
+      const keys = [
+        rec.submissionId,
+        rec.sprintId,
+        rec.reportId,
+        rec.candidateId,
+        rec.id,
+        rec.candidateEmail,
+        rec.jobId,
+      ]
+        .map(normKey)
+        .filter(Boolean);
+      for (const k of keys) {
+        if (!map.has(k)) map.set(k, rec);
+      }
+    }
+    return map;
+  }, [allShortlistRecords]);
+
+  const publishedSubmissions = useMemo(
+    () =>
+      uniqueSubmissions.filter(
+        (sub) =>
+          isSubmissionReportPublished(sub) ||
+          Boolean(
+            syncedAdminResult &&
+              (syncedAdminResult.submissionId === sub.submissionId ||
+                syncedAdminResult.candidateId === candidateId),
+          ),
+      ),
+    [uniqueSubmissions, syncedAdminResult, candidateId],
+  );
+
+  const pendingReviewCount = Math.max(
+    0,
+    uniqueSubmissions.length - publishedSubmissions.length,
+  );
+
+  const [fingerprintsByJobId, setFingerprintsByJobId] = useState<
+    Record<string, string>
+  >({});
+
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      const pairs = await Promise.all(
+        allJobOpenings.map(
+          async (job) =>
+            [job.id, await computeJobSprintFingerprint(job)] as const,
+        ),
+      );
+      if (!cancelled) {
+        setFingerprintsByJobId(Object.fromEntries(pairs));
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [allJobOpenings]);
+
+  const feedbackReportsMap = useMemo<Record<string, FeedbackReportRecord>>(() => {
+    const map: Record<string, FeedbackReportRecord> = {};
+    for (const sub of publishedSubmissions) {
+      const matchedSync =
+        syncedAdminResult &&
+        (syncedAdminResult.submissionId === sub.submissionId ||
+          syncedAdminResult.candidateId === candidateId)
+          ? syncedAdminResult
+          : null;
+      const report = buildFeedbackReportFromSubmission(sub, matchedSync);
+      map[report.id] = report;
+      map[sub.submissionId] = report;
+    }
+    return map;
+  }, [publishedSubmissions, syncedAdminResult, candidateId]);
+
+  const reportList = useMemo<FeedbackReportRecord[]>(() => {
+    const unique = new Map<string, FeedbackReportRecord>();
+    for (const report of Object.values(feedbackReportsMap)) {
+      unique.set(report.id, report);
+    }
+    return Array.from(unique.values());
+  }, [feedbackReportsMap]);
+
+  const assessmentHistory = useMemo<AssessmentHistoryItem[]>(() => {
+    return uniqueSubmissions.map((sub) => {
+      const matchedSync =
+        syncedAdminResult &&
+        (syncedAdminResult.submissionId === sub.submissionId ||
+          syncedAdminResult.candidateId === candidateId)
+          ? syncedAdminResult
+          : null;
+      const published = isSubmissionReportPublished(sub) || Boolean(matchedSync);
+      const score =
+        matchedSync?.score100 ?? sub.publishedReport?.overallScore ?? 0;
+      const isVerified = published && score >= 70;
+      const shortlisted = [sub.submissionId, sub.sprintId, sub.reportId]
+        .map(normKey)
+        .filter(Boolean)
+        .map((v) => shortlistByKey.get(v))
+        .find(Boolean);
+
+      const status: AssessmentHistoryItem['status'] = shortlisted
+        ? shortlisted.stage === 'interview'
+          ? 'Interview'
+          : 'Shortlisted'
+        : isVerified
+          ? 'Verified'
+          : 'In Review';
+
+      return {
+        id: sub.submissionId,
+        reportId: sub.reportId,
+        title: sub.roleTitle,
+        versionAndDate: `Submitted ${new Date(sub.submittedAt).toLocaleDateString()}`,
+        track: sub.trackLabel,
+        timeSpent: formatDurationMinutes(sub.elapsedSeconds),
+        scoreLabel: published ? `${score}/100` : 'Pending',
+        scoreVariant: published
+          ? score >= 85
+            ? 'verified-teal'
+            : 'verified-blue'
+          : 'pending',
+        status,
+        actionLabel: 'View feedback',
+        summary:
+          sub.approachExplanation ||
+          sub.notes ||
+          'Submitted via VettedSprint Workspace.',
+      };
+    });
+  }, [uniqueSubmissions, syncedAdminResult, candidateId, shortlistByKey]);
+
+  const verifiedMicroSprints = useMemo<VerifiedSprintItem[]>(() => {
+    return publishedSubmissions
+      .map((sub) => {
+        const matchedSync =
+          syncedAdminResult &&
+          (syncedAdminResult.submissionId === sub.submissionId ||
+            syncedAdminResult.candidateId === candidateId)
+            ? syncedAdminResult
+            : null;
+        const score =
+          matchedSync?.score100 ?? sub.publishedReport?.overallScore ?? 0;
+        return {
+          id: sub.submissionId,
+          reportId: sub.reportId,
+          title: sub.roleTitle,
+          subtitle: `${sub.trackLabel} · ${formatDurationMinutes(sub.elapsedSeconds)}`,
+          scoreLabel: `${score}/100`,
+          badgeTone: (score >= 85 ? 'teal' : 'blue') as 'teal' | 'blue',
+        };
+      })
+      .filter((item) => Number.parseInt(item.scoreLabel, 10) >= 70);
+  }, [publishedSubmissions, syncedAdminResult, candidateId]);
+
+  const isActiveSprintSubmitted = useMemo(() => {
+    if (!activeSprintId) return false;
+    return submittedSprintIds.includes(activeSprintId);
+  }, [activeSprintId, submittedSprintIds]);
+
+  const hasStartedAssessment = Boolean(
+    activeSprintId && !isActiveSprintSubmitted,
+  );
+
+  const activeSprintOpening = useMemo(() => {
+    if (!hasStartedAssessment || !activeSprintId) return null;
+    return (
+      allJobOpenings.find((job) => job.sprintId === activeSprintId) ?? null
+    );
+  }, [hasStartedAssessment, activeSprintId, allJobOpenings]);
+
+  const assessmentItems = useMemo<AssessmentRowItem[]>(() => {
+    const rows: AssessmentRowItem[] = [];
+    const seenSprintKeys = new Set<string>();
+
+    if (activeSprintOpening && !isActiveSprintSubmitted) {
+      const key = (
+        activeSprintOpening.sprintId || activeSprintOpening.id
+      ).toLowerCase();
+      seenSprintKeys.add(key);
+      rows.push({
+        id: `active-${activeSprintOpening.sprintId}`,
+        sprintId: activeSprintOpening.sprintId,
+        reportId: '',
+        status: 'In Progress',
+        statusPillTone: 'mint',
+        categoryAndCompany: activeSprintOpening.companyAndLocation,
+        title: activeSprintOpening.sprintName,
+        metaLine: `${activeSprintOpening.title} · ${activeSprintOpening.trackLabel}`,
+        actionLabel: 'Resume sprint',
+        actionTone: 'teal',
+        submissionSummary: activeSprintOpening.description,
+      });
+    }
+
+    for (const sub of uniqueSubmissions) {
+      const matchedSync =
+        syncedAdminResult &&
+        (syncedAdminResult.submissionId === sub.submissionId ||
+          syncedAdminResult.candidateId === candidateId)
+          ? syncedAdminResult
+          : null;
+      const published = isSubmissionReportPublished(sub) || Boolean(matchedSync);
+      const score =
+        matchedSync?.score100 ?? sub.publishedReport?.overallScore ?? 0;
+      const isVerified = published && score >= 70;
+      const sprintKey = (sub.sprintId || sub.submissionId).toLowerCase();
+      if (seenSprintKeys.has(sprintKey)) continue;
+      seenSprintKeys.add(sprintKey);
+
+      const shortlisted = [sub.submissionId, sub.sprintId, sub.reportId]
+        .map(normKey)
+        .filter(Boolean)
+        .map((v) => shortlistByKey.get(v))
+        .find(Boolean);
+
+      rows.push({
+        id: sub.submissionId,
+        sprintId: sub.sprintId,
+        reportId: sub.reportId,
+        status: isVerified ? 'Verified' : 'In Review',
+        statusPillTone: isVerified ? 'blue' : 'slate',
+        categoryAndCompany: sub.trackLabel,
+        scoreBadge: published ? `${score}/100` : undefined,
+        scoreBadgeTone: score >= 85 ? 'teal' : 'blue',
+        title: sub.roleTitle,
+        metaLine: `Submitted ${new Date(sub.submittedAt).toLocaleDateString()} · ${formatDurationMinutes(sub.elapsedSeconds)} · ${
+          shortlisted
+            ? shortlisted.stage === 'interview'
+              ? 'Interview stage'
+              : 'Shortlisted'
+            : published
+              ? 'Published by admin'
+              : 'Pending admin review'
+        }`,
+        actionLabel: 'View feedback',
+        actionTone: 'mint',
+        submissionSummary:
+          sub.approachExplanation ||
+          `${sub.completedDeliverables}/${sub.totalDeliverables} deliverables completed.`,
+        submittedAt: sub.submittedAt,
+        durationLabel: formatDurationMinutes(sub.elapsedSeconds),
+        deliverablesNote: `${sub.completedDeliverables}/${sub.totalDeliverables} deliverables`,
+      });
+    }
+
+    return rows;
+  }, [
+    activeSprintOpening,
+    isActiveSprintSubmitted,
+    uniqueSubmissions,
+    syncedAdminResult,
+    candidateId,
+    shortlistByKey,
+  ]);
 
   const demonstratedSkills = useMemo<string[]>(() => {
     return Array.isArray(storedAuth?.demonstratedSkills)
@@ -898,12 +1238,37 @@ export function CandidateDashboard() {
             location: nextLocation,
           }),
         );
+        window.dispatchEvent(new Event(CANDIDATE_SYNC_EVENT));
       } catch {
         // ignore storage errors
       }
     },
     [storedAuth, demonstratedSkills],
   );
+
+  useEffect(() => {
+    const savedTracks = saveCandidateTracks(selectedTracks);
+    const primaryTrack = savedTracks[0] || '';
+    setProfileTrack(primaryTrack);
+
+    const timer = window.setTimeout(() => {
+      persistProfileState(
+        profileName,
+        profileEmail,
+        primaryTrack,
+        savedTracks,
+        profileLocation,
+      );
+    }, 250);
+
+    return () => window.clearTimeout(timer);
+  }, [
+    selectedTracks,
+    profileName,
+    profileEmail,
+    profileLocation,
+    persistProfileState,
+  ]);
 
   const syncSprintSession = useCallback(() => {
     const latestSubmitted = getSubmittedSprintIds();
@@ -917,13 +1282,7 @@ export function CandidateDashboard() {
     setTimerRunning(Boolean(nextSprintId) && timerSnapshot.isTicking);
   }, []);
 
-  const {
-    exitCount: telemetryExitCount,
-    pasteCount: telemetryPasteCount,
-    elapsedSeconds: telemetryElapsedSeconds,
-    resetTelemetry,
-    getTelemetrySnapshot,
-  } = useAssessmentTelemetry({
+  const { resetTelemetry, getTelemetrySnapshot } = useAssessmentTelemetry({
     enabled: hasStartedAssessment,
     sprintId: activeSprintId,
     exitDebounceMs: 800,
@@ -997,6 +1356,19 @@ export function CandidateDashboard() {
       setStartedSprint(sprintId, sprintFingerprint);
       setExplanationDraft('');
       resetTelemetry();
+
+      upsertCandidateApplication({
+        id: `app-${sprintId}-${candidateId}`,
+        candidateId,
+        candidateName: profileName,
+        candidateEmail: profileEmail || undefined,
+        jobId: targetJob?.id ?? fallbackId,
+        jobTitle: targetJob?.title ?? sprintId,
+        companyName: targetJob?.companyAndLocation ?? 'Partner Employer',
+        stage: 'Sprint started',
+        updatedAt: new Date().toISOString(),
+      });
+
       try {
         sessionStorage.removeItem(`vettedsprint_telemetry_${sprintId}`);
         if (taskId) {
@@ -1030,9 +1402,12 @@ export function CandidateDashboard() {
     },
     [
       allJobOpenings,
+      candidateId,
       feedbackReportsMap,
       fingerprintsByJobId,
       navigate,
+      profileEmail,
+      profileName,
       resetTelemetry,
       submittedSprintIds,
       uniqueSubmissions,
@@ -1111,16 +1486,17 @@ export function CandidateDashboard() {
   ]);
 
   useEffect(() => {
-    if (!inspectedSubmission && !selectedItem) return;
+    if (!inspectedSubmission && !selectedItem && !shortlistDrawerOpen) return;
     function onKeyDown(e: KeyboardEvent) {
       if (e.key === 'Escape') {
         setInspectedSubmission(null);
         setSelectedItem(null);
+        setShortlistDrawerOpen(false);
       }
     }
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [inspectedSubmission, selectedItem]);
+  }, [inspectedSubmission, selectedItem, shortlistDrawerOpen]);
 
   const normalizedSelectedTracks = useMemo(
     () => new Set(selectedTracks.map((t) => normalizeTrackFilter(t))),
@@ -1169,18 +1545,9 @@ export function CandidateDashboard() {
       const next = exists
         ? prev.filter((t) => t !== trackLabel)
         : [...prev, trackLabel];
-      const nextPrimary = next[0] || '';
-      setProfileTrack(nextPrimary);
       setSelectedTrack('');
       setInspectingJob(null);
       setDetailJob(null);
-      persistProfileState(
-        profileName,
-        profileEmail,
-        nextPrimary,
-        next,
-        profileLocation,
-      );
       return next;
     });
   }
@@ -1275,6 +1642,7 @@ export function CandidateDashboard() {
     const telemetrySnapshot = getTelemetrySnapshot();
     const submissionId = `sub-${activeSprintId}-${Date.now()}`;
     const submissionReportId = `report-${activeSprintId}-${Date.now()}`;
+    const submittedAt = new Date().toISOString();
     const totalDeliverables = activeSprintOpening?.starterResources.length || 1;
     const completedDeliverables = explanationDraft.trim()
       ? totalDeliverables
@@ -1283,6 +1651,9 @@ export function CandidateDashboard() {
       (activeSprintOpening && fingerprintsByJobId[activeSprintOpening.id]) ||
       sessionStorage.getItem('vettedsprint_active_sprint_fp') ||
       undefined;
+    const roleTitle = activeSprintOpening?.title || activeSprintId;
+    const trackLabel =
+      activeSprintOpening?.trackLabel || profileTrack || 'General';
 
     setTimerRunning(false);
     markSprintSubmittedInStorage(
@@ -1294,9 +1665,9 @@ export function CandidateDashboard() {
       submissionId,
       sprintId: activeSprintId,
       reportId: submissionReportId,
-      roleTitle: activeSprintOpening?.title || activeSprintId,
-      trackLabel: activeSprintOpening?.trackLabel || profileTrack || 'General',
-      submittedAt: new Date().toISOString(),
+      roleTitle,
+      trackLabel,
+      submittedAt,
       elapsedSeconds,
       completedDeliverables,
       totalDeliverables,
@@ -1305,6 +1676,59 @@ export function CandidateDashboard() {
       reportStatus: 'pending_review',
       reportPublished: false,
       sprintFingerprint: activeFingerprint,
+    });
+
+    upsertCandidateApplication({
+      id: `app-${activeSprintId}-${candidateId}`,
+      candidateId,
+      candidateName: profileName,
+      candidateEmail: profileEmail || undefined,
+      jobId: activeSprintOpening?.id ?? activeSprintId,
+      jobTitle: roleTitle,
+      companyName: activeSprintOpening?.companyAndLocation ?? 'Partner Employer',
+      stage: 'Submitted',
+      updatedAt: submittedAt,
+    });
+
+    upsertCandidateSubmission({
+      id: submissionId,
+      candidateId,
+      candidateName: profileName,
+      candidateEmail: profileEmail || undefined,
+      jobId: activeSprintOpening?.id ?? activeSprintId,
+      openingTitle: roleTitle,
+      versionLabel: `Submitted · ${formatDurationMinutes(elapsedSeconds)}`,
+      submittedAt,
+      status: 'Submitted',
+      artifacts: (activeSprintOpening?.starterResources ?? []).map((res) => ({
+        label: getStarterDeliverableName({
+          explicitFilename: res.file,
+          employer: activeSprintOpening?.companyAndLocation,
+          roleTitle,
+          trackLabel,
+          taskTitle: activeSprintOpening?.sprintName,
+        }),
+        meta: res.tag,
+      })),
+      summaryNote: explanationDraft.trim() || undefined,
+      profile: {
+        email: profileEmail || undefined,
+        location: profileLocation,
+        roleTrack: trackLabel,
+      },
+      workspace: {
+        lastSavedAt: submittedAt,
+        notes: explanationDraft.trim() || undefined,
+      },
+      assessmentsTaken: uniqueSubmissions.map((sub) => ({
+        id: sub.submissionId,
+        title: sub.roleTitle,
+        track: sub.trackLabel,
+        status: isSubmissionReportPublished(sub) ? 'Scored' : 'Submitted',
+        score100: sub.publishedReport?.overallScore,
+        durationLabel: formatDurationMinutes(sub.elapsedSeconds),
+        completedAt: sub.submittedAt,
+      })),
     });
 
     try {
@@ -1501,13 +1925,16 @@ export function CandidateDashboard() {
   const completedAssessmentsTotal = uniqueSubmissions.length;
 
   const latestVerifiedScore = useMemo(() => {
+    if (typeof syncedAdminResult?.score100 === 'number') {
+      return Math.max(0, Math.min(100, Math.round(syncedAdminResult.score100)));
+    }
     const latestPublished = publishedSubmissions[0];
     if (!latestPublished?.publishedReport) return null;
     return Math.max(
       0,
       Math.min(100, Math.round(latestPublished.publishedReport.overallScore)),
     );
-  }, [publishedSubmissions]);
+  }, [publishedSubmissions, syncedAdminResult]);
 
   const activeJob = detailJob ?? inspectingJob;
 
@@ -1516,7 +1943,9 @@ export function CandidateDashboard() {
       <aside className="hidden flex-col justify-between border-r border-slate-200/80 bg-white lg:fixed lg:inset-y-0 lg:left-0 lg:z-40 lg:flex lg:w-56">
         <div className="flex min-h-0 flex-1 flex-col">
           <div className="flex h-16 shrink-0 items-center border-b border-slate-100 px-5">
-            <BrandLogo to="/" />
+            <div className="pointer-events-none select-none">
+              <BrandLogo />
+            </div>
           </div>
 
           <nav
@@ -1604,7 +2033,9 @@ export function CandidateDashboard() {
           <aside className="relative z-10 flex h-full w-64 max-w-[80vw] flex-col justify-between bg-white shadow-xl">
             <div className="flex min-h-0 flex-1 flex-col">
               <div className="flex h-16 shrink-0 items-center justify-between border-b border-slate-100 px-4">
-                <BrandLogo to="/" />
+                <div className="pointer-events-none select-none">
+                  <BrandLogo />
+                </div>
                 <button
                   type="button"
                   onClick={() => setMobileNavOpen(false)}
@@ -1699,7 +2130,9 @@ export function CandidateDashboard() {
             >
               <Menu className="h-5 w-5" />
             </button>
-            <BrandLogo to="/" />
+            <div className="pointer-events-none select-none">
+              <BrandLogo />
+            </div>
           </div>
           <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[#0B7B71] text-[11px] font-bold text-white">
             {avatarInitials}
@@ -1748,282 +2181,253 @@ export function CandidateDashboard() {
             </div>
           )}
 
+          {shortlistRecords.length > 0 && (
+            <section className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-emerald-200 bg-emerald-50/90 px-4 py-3">
+              <div className="min-w-0">
+                <p className="text-xs font-bold text-emerald-950">
+                  Shortlisted for interview ({shortlistRecords.length})
+                </p>
+                <p className="truncate text-[11px] text-emerald-800">
+                  {getShortlistRoleTitle(shortlistRecords[0], jobLookup)} ·{' '}
+                  {getShortlistCompanyName(shortlistRecords[0], jobLookup)} ·
+                  Stage: {shortlistRecords[0].stage}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => dismissShortlistRecord(shortlistRecords[0].id)}
+                className="inline-flex items-center gap-1 rounded-lg border border-emerald-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-emerald-900 hover:bg-emerald-100/70"
+              >
+                <X className="h-3.5 w-3.5" />
+                <span>Dismiss</span>
+              </button>
+            </section>
+          )}
+
           {activeNav === 'dashboard' && (
             <>
               <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
                 <div className="min-w-0 rounded-xl border border-slate-200/70 bg-white p-5">
-                  <p className="text-xs font-semibold text-slate-700">
-                    Completed assessments
+                  <p className="text-xs font-medium text-slate-600">
+                    Assessments taken
                   </p>
                   <p className="mt-2 text-2xl font-bold text-[#0F172A]">
                     {completedAssessmentsTotal}
                   </p>
-                  <p className="mt-1.5 text-[11px] text-slate-600">
+                  <p className="mt-1 text-[11px] text-slate-500">
                     {completedAssessmentsTotal === 0
-                      ? 'No sprints submitted yet'
-                      : `${publishedSubmissions.length} published · ${pendingReviewCount} pending review`}
+                      ? '0 completed · Start your first sprint'
+                      : `${publishedSubmissions.length} published · ${pendingReviewCount} pending`}
                   </p>
                 </div>
 
                 <div className="min-w-0 rounded-xl border border-slate-200/70 bg-white p-5">
-                  <p className="text-xs font-semibold text-slate-700">
+                  <p className="text-xs font-medium text-slate-600">
                     Latest verified score
                   </p>
                   <p className="mt-2 text-2xl font-bold text-[#0B7B71]">
                     {latestVerifiedScore !== null
                       ? `${latestVerifiedScore}/100`
-                      : 'Pending'}
+                      : '—'}
                   </p>
-                  <p className="mt-1.5 text-[11px] text-slate-600">
+                  <p className="mt-1 text-[11px] text-slate-500">
                     {latestVerifiedScore !== null
-                      ? 'Published by admin review'
-                      : pendingReviewCount > 0
-                        ? 'Awaiting admin grading & publish'
-                        : 'Awaiting first verified sprint'}
+                      ? 'Published by admin'
+                      : 'Appears after first graded sprint'}
                   </p>
                 </div>
 
                 <div className="min-w-0 rounded-xl border border-slate-200/70 bg-white p-5">
-                  <p className="text-xs font-semibold text-slate-700">
-                    Active task timer
+                  <p className="text-xs font-medium text-slate-600">
+                    Demonstrated skills
                   </p>
-                  <p className="mt-2 text-2xl font-bold text-[#0B7B71]">
-                    {hasStartedAssessment
-                      ? formatTimer(elapsedSeconds)
-                      : '00:00'}
+                  <p className="mt-2 text-2xl font-bold text-[#2B46A8]">
+                    {demonstratedSkills.length}
                   </p>
-                  <p className="mt-1.5 text-[11px] text-slate-600">
-                    {activeSprintOpening
-                      ? timerRunning
-                        ? `Running · ${activeSprintOpening.sprintName}`
-                        : `Paused · ${activeSprintOpening.sprintName}`
-                      : 'No active sprint in progress'}
+                  <p className="mt-1 text-[11px] text-slate-500">
+                    {demonstratedSkills.length === 0
+                      ? 'Complete a sprint to unlock badges'
+                      : demonstratedSkills.join(' · ')}
                   </p>
                 </div>
               </div>
 
-              {activeSprintOpening && !isActiveSprintSubmitted ? (
-                <section className="rounded-xl border border-[#0B7B71]/30 bg-[#F3FAF9] p-5">
-                  <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between sm:gap-4">
-                    <div className="min-w-0">
-                      <span className="inline-flex items-center gap-1.5 rounded-full bg-[#E6F4F2] px-2.5 py-0.5 text-[11px] font-semibold text-[#0B7B71]">
-                        <span className="h-1.5 w-1.5 rounded-full bg-[#0B7B71]" />
-                        In progress · {activeSprintOpening.track}
-                      </span>
-                      <h2 className="mt-2 text-base font-bold text-[#0F172A]">
-                        {activeSprintOpening.sprintName}
-                      </h2>
-                      <p className="mt-0.5 text-xs text-slate-600">
-                        {activeSprintOpening.title} ·{' '}
-                        {activeSprintOpening.companyAndLocation}
-                      </p>
-                      <p className="mt-1.5 text-[11px] font-medium text-slate-600">
-                        Telemetry active · Session{' '}
-                        {formatTimer(telemetryElapsedSeconds)} ·{' '}
-                        {telemetryExitCount} exits · {telemetryPasteCount}{' '}
-                        pastes
-                      </p>
-                    </div>
-
-                    <div className="flex shrink-0 flex-wrap items-center justify-end gap-2.5 self-end sm:self-auto">
-                      <button
-                        type="button"
-                        onClick={handleCompleteSprintSubmission}
-                        className="rounded-[6px] border border-[#0B7B71] bg-white px-3.5 py-2 text-xs font-semibold text-[#0B7B71] transition-colors hover:bg-[#E6F4F2]"
-                      >
-                        Complete &amp; submit
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          openWorkspaceForItem(activeSprintOpening.sprintId, {
-                            readOnly: false,
-                          })
-                        }
-                        className="rounded-[6px] bg-[#0B7B71] px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-[#09645C]"
-                      >
-                        Resume sprint
-                      </button>
-                    </div>
+              <section className="space-y-4 rounded-xl border border-slate-200/70 bg-white p-5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h2 className="text-sm font-bold text-[#0F172A]">
+                      Verified micro-sprints
+                    </h2>
+                    <p className="text-xs text-slate-600">
+                      Each verified sprint links directly to its rubric feedback
+                      report.
+                    </p>
                   </div>
-                </section>
-              ) : (
-                <section className="rounded-xl border border-slate-200/70 bg-white p-5">
-                  <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between sm:gap-4">
-                    <div className="min-w-0">
-                      <span className="inline-block rounded-full bg-slate-100 px-2.5 py-0.5 text-[10px] font-semibold text-slate-600">
-                        Not started
-                      </span>
-                      <h2 className="mt-2 text-base font-bold text-[#0F172A]">
-                        No active sprint in progress
-                      </h2>
-                      <p className="mt-1 text-xs text-slate-600">
-                        Browse open roles in your track and start a practical
-                        ~30-minute sprint to verify your skills.
-                      </p>
-                    </div>
+                  <button
+                    type="button"
+                    onClick={() => handleNavClick('job-openings')}
+                    className="inline-flex items-center gap-1 rounded-[6px] bg-[#E8ECFA] px-3 py-1.5 text-xs font-semibold text-[#1F53C4] transition-colors hover:bg-[#DCE3F8]"
+                  >
+                    <Plus className="h-3.5 w-3.5" />
+                    <span>Take new sprint</span>
+                  </button>
+                </div>
 
-                    <button
-                      type="button"
-                      onClick={() => handleNavClick('job-openings')}
-                      className="w-fit shrink-0 self-end rounded-[6px] bg-[#1F53C4] px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-[#1944A3] sm:self-auto"
-                    >
-                      Explore open roles
-                    </button>
+                {verifiedMicroSprints.length === 0 ? (
+                  <div className="rounded-xl border border-dashed border-slate-200 bg-[#F8FAFC] p-6 text-center">
+                    <p className="text-xs font-bold text-[#0F172A]">
+                      No verified micro-sprints yet
+                    </p>
+                    <p className="mx-auto mt-1 max-w-md text-xs text-slate-500">
+                      Complete a practical micro-sprint from Job openings to
+                      earn your first verified score and rubric feedback report.
+                    </p>
                   </div>
-                </section>
-              )}
+                ) : (
+                  <div className="grid grid-cols-1 gap-3.5 md:grid-cols-2">
+                    {verifiedMicroSprints.map((sprint) => (
+                      <div
+                        key={sprint.id}
+                        className="flex min-w-0 flex-col justify-between rounded-xl border border-slate-200/80 bg-[#F8FAFC] p-4"
+                      >
+                        <div className="flex items-start justify-between gap-3">
+                          <div className="min-w-0">
+                            <h3 className="truncate text-sm font-bold text-[#0F172A]">
+                              {sprint.title}
+                            </h3>
+                            <p className="mt-0.5 text-[11px] text-slate-500">
+                              {sprint.subtitle}
+                            </p>
+                          </div>
+                          <span
+                            className={`shrink-0 rounded-full px-2.5 py-0.5 text-[11px] font-bold text-white ${
+                              sprint.badgeTone === 'teal'
+                                ? 'bg-[#0B7B71]'
+                                : 'bg-[#2B46A8]'
+                            }`}
+                          >
+                            {sprint.scoreLabel}
+                          </span>
+                        </div>
 
-              <section className="rounded-xl border border-slate-200/70 bg-white p-5">
+                        <div className="mt-4 flex items-center justify-between border-t border-slate-200/70 pt-3">
+                          <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#0B7B71]">
+                            <CheckCircle2 className="h-3.5 w-3.5" />
+                            <span>Verified</span>
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              openReport(sprint.reportId || sprint.id)
+                            }
+                            className="text-xs font-semibold text-[#1F53C4] hover:underline"
+                          >
+                            View report →
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </section>
+
+              <section className="space-y-4 rounded-xl border border-slate-200/70 bg-white p-5">
                 <div className="flex flex-wrap items-center justify-between gap-3">
-                  <div className="flex min-w-0 flex-wrap items-center gap-2.5">
+                  <div>
                     <h2 className="text-sm font-bold text-[#0F172A]">
                       Assessment history
                     </h2>
-                    <span className="rounded-full bg-[#DCECE9] px-2.5 py-0.5 text-[10px] font-semibold text-[#0B7B71]">
-                      {trackBadgeText}
-                    </span>
-                    {isSyncingSubmissions && (
-                      <span className="rounded-full bg-slate-100 px-2.5 py-0.5 text-[10px] font-medium text-slate-600">
-                        Syncing...
-                      </span>
-                    )}
-                    {!isSyncingSubmissions && submissionsSyncError && (
-                      <span
-                        title={submissionsSyncError}
-                        className="rounded-full bg-amber-50 px-2.5 py-0.5 text-[10px] font-medium text-amber-700"
-                      >
-                        Cached view
-                      </span>
-                    )}
+                    <p className="text-xs text-slate-600">
+                      Review past attempts, time spent, and feedback reports.
+                    </p>
                   </div>
 
-                  <div className="relative w-full sm:w-52">
-                    <Search className="pointer-events-none absolute top-1/2 left-3 h-3.5 w-3.5 -translate-y-1/2 text-slate-500" />
+                  <div className="relative w-full sm:w-64">
+                    <Search className="pointer-events-none absolute top-1/2 left-3 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
                     <input
                       type="search"
                       value={historySearch}
                       onChange={(e) => setHistorySearch(e.target.value)}
-                      placeholder="Search assessment..."
-                      className="w-full rounded-[6px] border border-slate-200/90 bg-[#F8FAFC] py-1.5 pr-3 pl-8 text-xs text-[#0F172A] placeholder:text-slate-500 focus:border-[#0B7B71] focus:bg-white focus:outline-none"
+                      placeholder="Search assessments..."
+                      className="w-full rounded-[6px] border border-slate-200 bg-[#F8FAFC] py-1.5 pr-3 pl-8 text-xs text-[#0F172A] placeholder:text-slate-400 focus:border-[#0B7B71] focus:bg-white focus:outline-none"
                     />
                   </div>
                 </div>
 
-                {selectedItem ? (
-                  <div className="mt-4 rounded-lg bg-[#F8FAFC] p-4 text-xs">
-                    <button
-                      type="button"
-                      onClick={() => setSelectedItem(null)}
-                      className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-600 hover:text-[#0F172A]"
-                    >
-                      <ArrowLeft className="h-3 w-3" />
-                      <span>Back to history</span>
-                    </button>
-                    <h3 className="mt-2 font-bold text-[#0F172A]">
-                      {selectedItem.title}
-                    </h3>
-                    <p className="mt-1 text-[11px] text-slate-600">
-                      {selectedItem.summary}
-                    </p>
-                  </div>
-                ) : filteredHistory.length === 0 ? (
-                  <div className="mt-4 flex flex-col rounded-xl border border-dashed border-slate-200 bg-[#FAFBFB] px-6 py-10 text-left sm:items-center sm:text-center">
-                    <ClipboardCheck className="h-6 w-6 text-slate-400 sm:mx-auto" />
-                    <h3 className="mt-2.5 text-xs font-bold text-[#0F172A]">
-                      No assessments completed yet
-                    </h3>
-                    <p className="mt-1 max-w-md text-[11px] text-slate-600 sm:mx-auto">
-                      Your submitted sprints, assessor review statuses, and
-                      verified scores will appear here once you complete your
-                      first task.
-                    </p>
-                    <button
-                      type="button"
-                      onClick={() => handleNavClick('job-openings')}
-                      className="mt-4 inline-flex w-fit shrink-0 items-center gap-1.5 self-end rounded-[6px] bg-[#0B7B71] px-3.5 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-[#09645C] sm:self-center"
-                    >
-                      <Play className="h-3 w-3 fill-current" />
-                      <span>Start first assessment</span>
-                    </button>
+                {filteredHistory.length === 0 ? (
+                  <div className="rounded-xl border border-dashed border-slate-200 bg-[#F8FAFC] p-6 text-center text-xs text-slate-500">
+                    {assessmentHistory.length === 0
+                      ? 'No sprint submissions yet.'
+                      : 'No assessments match your search.'}
                   </div>
                 ) : (
-                  <div className="mt-4 overflow-x-auto">
-                    <table className="w-full min-w-[620px] border-collapse text-left">
+                  <div className="overflow-x-auto">
+                    <table className="w-full min-w-[600px] border-collapse text-left text-xs">
                       <thead>
-                        <tr className="border-b border-slate-200/80 text-[11px] font-semibold text-slate-600">
-                          <th className="py-2.5 pr-4 font-semibold">
-                            Assessment task
-                          </th>
-                          <th className="px-3 py-2.5 font-semibold">Track</th>
-                          <th className="px-3 py-2.5 font-semibold">
-                            Time spent
-                          </th>
-                          <th className="px-3 py-2.5 font-semibold">Score</th>
-                          <th className="px-3 py-2.5 font-semibold">Status</th>
-                          <th className="py-2.5 pl-3 text-right font-semibold">
-                            Action
-                          </th>
+                        <tr className="border-b border-slate-200/80 text-[11px] font-semibold text-slate-500">
+                          <th className="py-2.5 pr-3">Assessment</th>
+                          <th className="px-3 py-2.5">Track</th>
+                          <th className="px-3 py-2.5">Time</th>
+                          <th className="px-3 py-2.5">Score</th>
+                          <th className="px-3 py-2.5">Status</th>
+                          <th className="py-2.5 pl-3 text-right">Action</th>
                         </tr>
                       </thead>
-                      <tbody className="divide-y divide-slate-100 text-xs">
-                        {filteredHistory.map((item) => {
-                          const canOpenFeedback = Boolean(
-                            item.reportId && feedbackReportsMap[item.reportId],
-                          );
-                          return (
-                            <tr key={item.id} className="align-middle">
-                              <td className="py-3.5 pr-4">
-                                <p className="font-bold text-[#0F172A]">
-                                  {item.title}
-                                </p>
-                                <p className="mt-0.5 text-[11px] text-slate-600">
-                                  {item.versionAndDate}
-                                </p>
-                              </td>
-                              <td className="px-3 py-3.5 text-slate-700">
-                                {item.track}
-                              </td>
-                              <td className="px-3 py-3.5 text-slate-700">
-                                {item.timeSpent}
-                              </td>
-                              <td className="px-3 py-3.5">
-                                <span
-                                  className={`inline-block rounded-full px-2.5 py-0.5 text-[11px] font-semibold ${
-                                    item.scoreVariant === 'verified-teal'
-                                      ? 'bg-[#0B7B71] text-white'
-                                      : item.scoreVariant === 'verified-blue'
-                                        ? 'bg-[#1F53C4] text-white'
-                                        : 'bg-amber-50 text-amber-700'
-                                  }`}
-                                >
-                                  {item.scoreLabel}
-                                </span>
-                              </td>
-                              <td className="px-3 py-3.5 text-slate-700">
+                      <tbody className="divide-y divide-slate-100">
+                        {filteredHistory.map((item) => (
+                          <tr key={item.id} className="hover:bg-slate-50/70">
+                            <td className="py-3 pr-3">
+                              <p className="font-bold text-[#0F172A]">
+                                {item.title}
+                              </p>
+                              <p className="text-[11px] text-slate-500">
+                                {item.versionAndDate}
+                              </p>
+                            </td>
+                            <td className="px-3 py-3 text-slate-600">
+                              {item.track}
+                            </td>
+                            <td className="px-3 py-3 text-slate-600">
+                              {item.timeSpent}
+                            </td>
+                            <td className="px-3 py-3">
+                              <span
+                                className={`inline-flex rounded-full px-2.5 py-0.5 text-[11px] font-bold ${
+                                  item.scoreVariant === 'verified-teal'
+                                    ? 'bg-[#DCECE9] text-[#0B7B71]'
+                                    : item.scoreVariant === 'verified-blue'
+                                      ? 'bg-[#E8ECFA] text-[#1F53C4]'
+                                      : 'bg-amber-50 text-amber-700'
+                                }`}
+                              >
+                                {item.scoreLabel}
+                              </span>
+                            </td>
+                            <td className="px-3 py-3">
+                              <span
+                                className={`inline-flex rounded-full px-2.5 py-0.5 text-[11px] font-semibold ${
+                                  item.status === 'Interview' ||
+                                  item.status === 'Shortlisted'
+                                    ? 'bg-emerald-100 text-emerald-800'
+                                    : item.status === 'Verified'
+                                      ? 'bg-[#E6F4F2] text-[#0B7B71]'
+                                      : 'bg-slate-100 text-slate-600'
+                                }`}
+                              >
                                 {item.status}
-                              </td>
-                              <td className="py-3.5 pl-3 text-right">
-                                <button
-                                  type="button"
-                                  disabled={!canOpenFeedback && !item.summary}
-                                  onClick={() => {
-                                    if (canOpenFeedback) {
-                                      openReport(item.reportId);
-                                    } else {
-                                      setSelectedItem(item);
-                                    }
-                                  }}
-                                  className="rounded-[6px] border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-[#0F172A] transition-colors hover:bg-slate-50"
-                                >
-                                  {canOpenFeedback
-                                    ? 'View feedback'
-                                    : 'Details'}
-                                </button>
-                              </td>
-                            </tr>
-                          );
-                        })}
+                              </span>
+                            </td>
+                            <td className="py-3 pl-3 text-right">
+                              <button
+                                type="button"
+                                onClick={() => setSelectedItem(item)}
+                                className="font-semibold text-[#1F53C4] hover:underline"
+                              >
+                                {item.actionLabel}
+                              </button>
+                            </td>
+                          </tr>
+                        ))}
                       </tbody>
                     </table>
                   </div>
@@ -2033,1003 +2437,1099 @@ export function CandidateDashboard() {
           )}
 
           {activeNav === 'job-openings' && (
-            <div className="space-y-4">
-              {!activeJob ? (
-                <>
-                  <div className="flex flex-col gap-2.5 sm:flex-row sm:items-start sm:justify-between sm:gap-4">
-                    <div className="min-w-0">
-                      <h1 className="text-xl font-bold tracking-tight text-[#0F172A]">
-                        Open roles · Apply via micro-sprint
-                      </h1>
-                      <p className="mt-1 max-w-2xl text-xs text-slate-600">
-                        Skip the CV queue. Every employer role below includes the
-                        exact 3–7 day practical sprint you solve to apply directly
-                        to the hiring team.
-                      </p>
-                    </div>
-                  </div>
-
-                  <div className="flex flex-col gap-3 rounded-xl border border-slate-200/70 bg-white p-3.5 md:flex-row md:flex-nowrap md:items-center md:justify-between">
-                    <div className="flex min-w-0 flex-wrap items-center gap-2">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setOpeningsScope('all');
-                          setSelectedTrack('');
-                          setInspectingJob(null);
-                          setDetailJob(null);
-                        }}
-                        className={`rounded-full px-3 py-1 text-xs font-semibold transition ${
-                          openingsScope === 'all'
-                            ? 'bg-[#0B7B71] text-white'
-                            : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
-                        }`}
-                      >
-                        All openings ({allJobOpenings.length})
-                      </button>
-
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setOpeningsScope('my-track');
-                          setSelectedTrack('');
-                          setInspectingJob(null);
-                          setDetailJob(null);
-                        }}
-                        className={`rounded-full px-3 py-1 text-xs font-semibold transition ${
-                          openingsScope === 'my-track'
-                            ? 'bg-[#0B7B71] text-white'
-                            : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
-                        }`}
-                      >
-                        My track
-                      </button>
-
-                      {availableTrackFilters.map((track) => {
-                        const active = selectedTrack === track;
-                        return (
-                          <button
-                            key={track}
-                            type="button"
-                            onClick={() => {
-                              setSelectedTrack(track);
-                              setInspectingJob(null);
-                              setDetailJob(null);
-                            }}
-                            className={`rounded-full px-3 py-1 text-xs font-medium transition-colors ${
-                              active
-                                ? 'bg-[#0B7B71] font-semibold text-white'
-                                : 'bg-white text-slate-700 ring-1 ring-slate-200/80 hover:bg-slate-50'
-                            }`}
-                          >
-                            {track}
-                          </button>
-                        );
-                      })}
-                    </div>
-
-                    <div className="relative w-full shrink-0 md:w-56">
-                      <Search className="pointer-events-none absolute top-1/2 left-3 h-3.5 w-3.5 -translate-y-1/2 text-slate-500" />
-                      <input
-                        type="search"
-                        value={searchQuery}
-                        onChange={(e) => setSearchQuery(e.target.value)}
-                        placeholder="Search assessment..."
-                        className="w-full rounded-[6px] border border-slate-200/90 bg-white py-1.5 pr-3 pl-8 text-xs text-[#0F172A] placeholder:text-slate-500 focus:border-[#0B7B71] focus:outline-none"
-                      />
-                    </div>
-                  </div>
-
-                  {filteredJobs.length === 0 ? (
-                    <div className="rounded-xl border border-slate-200/80 bg-white p-8 text-left sm:text-center">
-                      <p className="text-xs font-bold text-[#0F172A]">
-                        No open employer roles match your current filter
-                        {openingsScope === 'my-track' && selectedTracks.length > 0
-                          ? ` in ${selectedTracks.join(', ')}`
-                          : ''}
-                        .
-                      </p>
-                      <div className="mt-3 flex flex-wrap items-center justify-end gap-2 sm:justify-center">
-                        {openingsScope === 'my-track' &&
-                          allJobOpenings.length > 0 && (
-                            <button
-                              type="button"
-                              onClick={() => setOpeningsScope('all')}
-                              className="rounded-[6px] border border-[#0B7B71] bg-white px-4 py-2 text-xs font-semibold text-[#0B7B71] hover:bg-[#E6F4F2]"
-                            >
-                              Show all openings ({allJobOpenings.length})
-                            </button>
-                          )}
-                        <button
-                          type="button"
-                          onClick={() => handleNavClick('profile')}
-                          className="rounded-[6px] bg-[#0B7B71] px-4 py-2 text-xs font-semibold text-white hover:bg-[#09645C]"
-                        >
-                          Manage tracks in Profile
-                        </button>
-                      </div>
-                    </div>
-                  ) : (
-                    <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
-                      {filteredJobs.map((job) => {
-                        const duplicateRecord = findDuplicateSubmissionForJob(
-                          uniqueSubmissions,
-                          job,
-                          fingerprintsByJobId[job.id],
-                        );
-                        const isApplied =
-                          Boolean(duplicateRecord) ||
-                          submittedSprintIds.includes(job.sprintId);
-
-                        return (
-                          <article
-                            key={job.id}
-                            className="flex min-w-0 flex-col justify-between rounded-xl border border-slate-200/70 bg-white p-5"
-                          >
-                            <div>
-                              <div className="flex flex-wrap items-center justify-between gap-2">
-                                <div className="flex flex-wrap items-center gap-1.5">
-                                  <span className="rounded-full bg-[#DCECE9] px-2.5 py-0.5 text-[10px] font-semibold text-[#0B7B71]">
-                                    {job.companyAndLocation}
-                                  </span>
-                                  {isApplied && (
-                                    <span className="rounded-full bg-emerald-100 px-2.5 py-0.5 text-[10px] font-semibold text-emerald-800">
-                                      Applied
-                                    </span>
-                                  )}
-                                </div>
-                                {job.compensation && (
-                                  <span className="text-[11px] font-semibold text-[#1F53C4]">
-                                    {job.compensation}
-                                  </span>
-                                )}
-                              </div>
-
-                              <h2 className="mt-3 text-base font-bold text-[#0F172A]">
-                                {job.title}
-                              </h2>
-
-                              <p className="mt-1.5 text-xs leading-relaxed text-slate-600">
-                                {job.description}
-                              </p>
-
-                              <div className="mt-4 rounded-lg bg-[#F5F7F9] px-3.5 py-2.5">
-                                <div className="flex items-center justify-between gap-2 text-[10px]">
-                                  <span className="font-medium text-slate-600">
-                                    Required sprint to apply
-                                  </span>
-                                  <span
-                                    className={
-                                      isApplied
-                                        ? 'font-semibold text-emerald-700'
-                                        : job.sprintBadgeTone === 'teal'
-                                          ? 'font-semibold text-[#0B7B71]'
-                                          : 'font-semibold text-[#1F53C4]'
-                                    }
-                                  >
-                                    {isApplied ? 'Applied' : job.sprintBadge}
-                                  </span>
-                                </div>
-                                <p className="mt-1 text-xs font-bold text-[#0F172A]">
-                                  {job.sprintName}
-                                </p>
-                              </div>
-                            </div>
-
-                            <div className="mt-4 flex flex-col gap-2 pt-1 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between">
-                              <span className="text-[10px] font-medium text-slate-600">
-                                {isApplied
-                                  ? 'Applied · Sprint submitted'
-                                  : job.applicantsCount === 0
-                                    ? 'Be the first to apply'
-                                    : `${job.applicantsCount} applicants in sprint`}
-                              </span>
-                              <div className="flex flex-wrap items-center justify-end gap-2 self-end sm:self-auto">
-                                {isApplied &&
-                                  duplicateRecord &&
-                                  isSubmissionReportPublished(
-                                    duplicateRecord,
-                                  ) && (
-                                    <button
-                                      type="button"
-                                      onClick={() =>
-                                        openReport(duplicateRecord.reportId)
-                                      }
-                                      className="rounded-[6px] border border-[#0B7B71] bg-white px-3 py-1.5 text-xs font-semibold text-[#0B7B71] transition-colors hover:bg-[#E6F4F2]"
-                                    >
-                                      View feedback
-                                    </button>
-                                  )}
-                                <button
-                                  type="button"
-                                  onClick={() => void handleInspectJob(job)}
-                                  className="rounded-[6px] bg-[#1F53C4] px-3.5 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-[#1944A3]"
-                                >
-                                  view job details
-                                </button>
-                              </div>
-                            </div>
-                          </article>
-                        );
-                      })}
-                    </div>
-                  )}
-                </>
-              ) : (
-                <div className="space-y-4">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setInspectingJob(null);
-                      setDetailJob(null);
-                    }}
-                    className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-700 hover:text-[#0F172A]"
-                  >
-                    <ArrowLeft className="h-3.5 w-3.5" />
-                    <span>Back to job openings</span>
-                  </button>
-
-                  {(() => {
-                    const duplicateRecord = findDuplicateSubmissionForJob(
-                      uniqueSubmissions,
-                      activeJob,
-                      fingerprintsByJobId[activeJob.id],
-                    );
-                    const isApplied =
-                      Boolean(duplicateRecord) ||
-                      submittedSprintIds.includes(activeJob.sprintId);
-
-                    return (
-                      <div className="rounded-xl border border-slate-200/70 bg-white p-6">
-                        <div className="flex flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-start sm:justify-between sm:gap-4">
-                          <div className="min-w-0">
-                            <div className="flex flex-wrap items-center gap-2">
-                              <span className="rounded-full bg-[#DCECE9] px-2.5 py-0.5 text-[10px] font-semibold text-[#0B7B71]">
-                                {activeJob.trackLabel}
-                              </span>
-                              {isApplied && (
-                                <span className="rounded-full bg-emerald-100 px-2.5 py-0.5 text-[10px] font-semibold text-emerald-800">
-                                  Applied
-                                </span>
-                              )}
-                              {isLoadingJobDetails && (
-                                <span className="rounded-full bg-slate-100 px-2.5 py-0.5 text-[10px] font-medium text-slate-600">
-                                  Syncing rubric...
-                                </span>
-                              )}
-                              <span className="text-[11px] font-medium text-slate-600">
-                                {activeJob.durationLabel}
-                              </span>
-                            </div>
-
-                            <h2 className="mt-2.5 text-xl font-bold text-[#0F172A]">
-                              {activeJob.sprintName}
-                            </h2>
-                            <p className="mt-1 text-xs leading-relaxed text-slate-600">
-                              {activeJob.description}
-                            </p>
-                          </div>
-
-                          <div className="flex flex-wrap items-center justify-end gap-2 self-end sm:self-auto">
-                            {isApplied &&
-                              duplicateRecord &&
-                              isSubmissionReportPublished(
-                                duplicateRecord,
-                              ) && (
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    openReport(duplicateRecord.reportId)
-                                  }
-                                  className="rounded-[6px] border border-[#0B7B71] bg-white px-4 py-2 text-xs font-semibold text-[#0B7B71] transition-colors hover:bg-[#E6F4F2]"
-                                >
-                                  View feedback
-                                </button>
-                              )}
-                            <button
-                              type="button"
-                              disabled={isApplied}
-                              onClick={() => void beginSprintSession(activeJob)}
-                              className={`inline-flex items-center gap-1.5 rounded-[6px] px-4 py-2 text-xs font-semibold transition-colors ${
-                                isApplied
-                                  ? 'cursor-not-allowed bg-emerald-50 text-emerald-800 ring-1 ring-emerald-200'
-                                  : 'bg-[#0B7B71] text-white hover:bg-[#09645C]'
-                              }`}
-                            >
-                              {isApplied ? (
-                                <Check className="h-3.5 w-3.5" />
-                              ) : (
-                                <Play className="h-3 w-3 fill-current" />
-                              )}
-                              <span>
-                                {isApplied ? 'Applied' : 'Begin assessment'}
-                              </span>
-                            </button>
-                          </div>
-                        </div>
-                      </div>
-                    );
-                  })()}
-
-                  <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
-                    <div className="min-w-0 rounded-xl border border-slate-200/70 bg-white p-6 lg:col-span-7">
-                      <h3 className="text-sm font-bold text-[#0F172A]">
-                        Role instructions
-                      </h3>
-
-                      <ul className="mt-3 space-y-2.5 text-xs leading-relaxed text-slate-700">
-                        {activeJob.instructions.map((step) => (
-                          <li key={step} className="flex items-start gap-2.5">
-                            <span className="mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full bg-slate-500" />
-                            <span>{step}</span>
-                          </li>
-                        ))}
-                      </ul>
-
-                      <div className="mt-6">
-                        <h4 className="text-xs font-bold text-[#0F172A]">
-                          Starter resources
-                        </h4>
-                        <div className="mt-2.5 space-y-2">
-                          {activeJob.starterResources.map((res) => (
-                            <div
-                              key={res.file}
-                              className="flex flex-wrap items-center justify-between gap-2 rounded-[6px] border border-slate-200/80 bg-[#F8FAFC] px-3 py-2 text-xs"
-                            >
-                              <span className="break-all font-mono text-[11px] font-medium text-[#0F172A]">
-                                {res.file}
-                              </span>
-                              <span className="text-[10px] font-medium text-slate-600">
-                                {res.tag}
-                              </span>
-                            </div>
-                          ))}
-                        </div>
-                      </div>
-                    </div>
-
-                    <div className="min-w-0 rounded-xl border border-slate-200/70 bg-white p-6 lg:col-span-5">
-                      <div className="flex items-center justify-between gap-2">
-                        <h3 className="text-sm font-bold text-[#0F172A]">
-                          Evaluation rubric
-                        </h3>
-                        <span className="text-[10px] font-medium text-slate-600">
-                          100% transparent
-                        </span>
-                      </div>
-
-                      <div className="mt-3.5 space-y-3">
-                        {activeJob.rubric.map((criterion) => (
-                          <div
-                            key={criterion.title}
-                            className="rounded-lg border border-slate-200/70 bg-[#F8FAFC] p-3.5"
-                          >
-                            <div className="flex items-center justify-between gap-2 text-xs font-bold text-[#0F172A]">
-                              <span>{criterion.title}</span>
-                              <span className="shrink-0 text-[#0B7B71]">
-                                {criterion.weight}
-                              </span>
-                            </div>
-                            <p className="mt-1 text-[11px] leading-relaxed text-slate-600">
-                              {criterion.description}
-                            </p>
-                          </div>
-                        ))}
-                      </div>
-                    </div>
-                  </div>
-                </div>
-              )}
-            </div>
-          )}
-
-          {activeNav === 'assessments' && (
-            <div className="space-y-4">
-              <div className="flex flex-col gap-2.5 sm:flex-row sm:flex-wrap sm:items-start sm:justify-between sm:gap-4">
+            <>
+              <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
                 <div className="min-w-0">
-                  <h1 className="text-xl font-bold tracking-tight text-[#0F172A]">
-                    Assessments
+                  <h1 className="text-2xl font-bold tracking-tight text-[#0F172A]">
+                    Job openings
                   </h1>
                   <p className="mt-0.5 text-xs text-slate-600">
-                    Track your active in-platform sprints, pending assessor
-                    reviews, and verified feedback reports.
+                    {openingsScope === 'my-track'
+                      ? 'Showing roles tailored to your selected profile track(s).'
+                      : 'Browse live roles and complete their practical micro-sprint to apply.'}
                   </p>
                 </div>
 
-                <button
-                  type="button"
-                  onClick={() => handleNavClick('job-openings')}
-                  className="inline-flex w-fit shrink-0 items-center gap-1.5 self-end rounded-[6px] bg-[#0B7B71] px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-[#09645C] sm:self-auto"
-                >
-                  <Briefcase className="h-3.5 w-3.5" />
-                  <span>Browse job openings</span>
-                </button>
+                <div className="flex shrink-0 items-center gap-1 rounded-lg border border-slate-200 bg-white p-1">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setOpeningsScope('all');
+                      setInspectingJob(null);
+                      setDetailJob(null);
+                    }}
+                    className={`rounded-md px-3 py-1.5 text-xs font-semibold transition-colors ${
+                      openingsScope === 'all'
+                        ? 'bg-[#0B7B71] text-white'
+                        : 'text-slate-600 hover:bg-slate-50'
+                    }`}
+                  >
+                    All openings
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setOpeningsScope('my-track');
+                      setInspectingJob(null);
+                      setDetailJob(null);
+                    }}
+                    className={`rounded-md px-3 py-1.5 text-xs font-semibold transition-colors ${
+                      openingsScope === 'my-track'
+                        ? 'bg-[#0B7B71] text-white'
+                        : 'text-slate-600 hover:bg-slate-50'
+                    }`}
+                  >
+                    My track
+                  </button>
+                </div>
               </div>
 
-              <div className="rounded-xl border border-slate-200/70 bg-white p-5">
-                <div className="flex flex-wrap items-center gap-2">
-                  {(
-                    ['All', 'In Progress', 'In Review', 'Verified'] as const
-                  ).map((tab) => {
-                    const active = assessmentFilter === tab;
+              <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200/70 bg-white p-3.5">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSelectedTrack('');
+                      setInspectingJob(null);
+                      setDetailJob(null);
+                    }}
+                    className={`rounded-full px-3 py-1 text-xs font-semibold transition-colors ${
+                      selectedTrack === ''
+                        ? 'bg-[#0B7B71] text-white'
+                        : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                    }`}
+                  >
+                    All roles
+                  </button>
+                  {availableTrackFilters.map((filter) => (
+                    <button
+                      key={filter}
+                      type="button"
+                      onClick={() => {
+                        setSelectedTrack(filter);
+                        setInspectingJob(null);
+                        setDetailJob(null);
+                      }}
+                      className={`rounded-full px-3 py-1 text-xs font-semibold transition-colors ${
+                        selectedTrack === filter
+                          ? 'bg-[#0B7B71] text-white'
+                          : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                      }`}
+                    >
+                      {filter}
+                    </button>
+                  ))}
+                </div>
+
+                <div className="relative w-full sm:w-64">
+                  <Search className="pointer-events-none absolute top-1/2 left-3 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+                  <input
+                    type="search"
+                    value={searchQuery}
+                    onChange={(e) => setSearchQuery(e.target.value)}
+                    placeholder="Search roles or sprints..."
+                    className="w-full rounded-[6px] border border-slate-200 bg-[#F8FAFC] py-1.5 pr-3 pl-8 text-xs text-[#0F172A] placeholder:text-slate-400 focus:border-[#0B7B71] focus:bg-white focus:outline-none"
+                  />
+                </div>
+              </div>
+
+              {activeJob ? (
+                <section className="space-y-4 rounded-xl border border-slate-200/80 bg-white p-5">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setInspectingJob(null);
+                        setDetailJob(null);
+                      }}
+                      className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-600 hover:text-[#0F172A]"
+                    >
+                      <ArrowLeft className="h-3.5 w-3.5" />
+                      <span>Back to job openings</span>
+                    </button>
+                    {isLoadingJobDetails && (
+                      <span className="text-[11px] font-medium text-slate-500">
+                        Loading latest task version...
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="flex flex-wrap items-start justify-between gap-4 border-b border-slate-100 pb-4">
+                    <div className="space-y-1">
+                      <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                        <span className="rounded-full bg-[#DCECE9] px-2.5 py-0.5 font-semibold text-[#0B7B71]">
+                          {activeJob.sprintBadge}
+                        </span>
+                        <span className="font-semibold text-[#1F53C4]">
+                          {activeJob.compensation}
+                        </span>
+                        <span className="text-slate-500">
+                          {activeJob.companyAndLocation}
+                        </span>
+                      </div>
+                      <h2 className="text-xl font-bold text-[#0F172A]">
+                        {activeJob.title}
+                      </h2>
+                      <p className="text-xs text-slate-600">
+                        {activeJob.description}
+                      </p>
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() => void beginSprintSession(activeJob)}
+                      className="inline-flex items-center gap-1.5 rounded-[6px] bg-[#0B7B71] px-4 py-2 text-xs font-semibold text-white hover:bg-[#09645C]"
+                    >
+                      <Play className="h-3.5 w-3.5" />
+                      <span>Begin assessment</span>
+                    </button>
+                  </div>
+
+                  <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+                    <div className="space-y-2 rounded-lg bg-[#F8FAFC] p-4">
+                      <h3 className="text-xs font-bold text-[#0F172A]">
+                        Sprint instructions
+                      </h3>
+                      <ul className="list-disc space-y-1.5 pl-4 text-xs text-slate-700">
+                        {activeJob.instructions.map((line, idx) => (
+                          <li key={`${idx}-${line.slice(0, 16)}`}>{line}</li>
+                        ))}
+                      </ul>
+                    </div>
+
+                    <div className="space-y-2 rounded-lg bg-[#F8FAFC] p-4">
+                      <h3 className="text-xs font-bold text-[#0F172A]">
+                        Evaluation rubric
+                      </h3>
+                      <div className="space-y-2">
+                        {activeJob.rubric.map((r) => (
+                          <div
+                            key={r.title}
+                            className="rounded-md border border-slate-200/80 bg-white p-2.5 text-xs"
+                          >
+                            <div className="flex items-center justify-between font-bold text-[#0F172A]">
+                              <span>{r.title}</span>
+                              <span className="text-[#0B7B71]">{r.weight}</span>
+                            </div>
+                            <p className="mt-0.5 text-[11px] text-slate-600">
+                              {r.description}
+                            </p>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  </div>
+                </section>
+              ) : filteredJobs.length === 0 ? (
+                <div className="rounded-xl border border-dashed border-slate-200 bg-white p-8 text-center text-xs text-slate-500">
+                  No job openings match your current filters.
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+                  {filteredJobs.map((job) => {
+                    const fp = fingerprintsByJobId[job.id];
+                    const existingSubmission = findDuplicateSubmissionForJob(
+                      uniqueSubmissions,
+                      job,
+                      fp,
+                    );
+                    const shortlisted =
+                      shortlistByKey.get(normKey(job.id)) ||
+                      (job.sprintId
+                        ? shortlistByKey.get(normKey(job.sprintId))
+                        : undefined);
+
                     return (
-                      <button
-                        key={tab}
-                        type="button"
-                        onClick={() => {
-                          setAssessmentFilter(tab);
-                          setInspectedSubmission(null);
-                        }}
-                        className={`rounded-full px-3 py-1 text-[11px] font-medium transition-colors ${
-                          active
-                            ? 'bg-[#0B7B71] font-semibold text-white'
-                            : 'bg-[#F5F7F9] text-slate-700 hover:bg-slate-200/70'
-                        }`}
+                      <article
+                        key={job.id}
+                        className="flex min-w-0 flex-col justify-between rounded-xl border border-slate-200/80 bg-white p-5"
                       >
-                        {tab} ({filterCounts[tab]})
-                      </button>
+                        <div>
+                          <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="rounded-full bg-[#DCECE9] px-2.5 py-0.5 font-semibold text-[#0B7B71]">
+                                {job.sprintBadge}
+                              </span>
+                              {shortlisted && (
+                                <span className="rounded-full bg-emerald-100 px-2.5 py-0.5 font-semibold text-emerald-800">
+                                  {shortlisted.stage === 'interview'
+                                    ? 'Interview'
+                                    : 'Shortlisted'}
+                                </span>
+                              )}
+                            </div>
+                            <span className="font-semibold text-[#1F53C4]">
+                              {job.compensation}
+                            </span>
+                          </div>
+
+                          <h2 className="mt-2.5 text-base font-bold text-[#0F172A]">
+                            {job.title}
+                          </h2>
+                          <p className="text-[11px] text-slate-500">
+                            {job.companyAndLocation} · {job.durationLabel}
+                          </p>
+                          <p className="mt-2 line-clamp-2 text-xs text-slate-600">
+                            {job.description}
+                          </p>
+                        </div>
+
+                        <div className="mt-4 flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-3">
+                          <button
+                            type="button"
+                            onClick={() => void handleInspectJob(job)}
+                            className="text-xs font-semibold text-slate-600 hover:text-[#0F172A]"
+                          >
+                            View brief
+                          </button>
+
+                          {existingSubmission ? (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                openReport(
+                                  existingSubmission.reportId ||
+                                    existingSubmission.submissionId,
+                                )
+                              }
+                              className="rounded-[6px] bg-[#E8ECFA] px-3.5 py-1.5 text-xs font-semibold text-[#1F53C4] hover:bg-[#DCE3F8]"
+                            >
+                              Applied · View status
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => void beginSprintSession(job)}
+                              className="inline-flex items-center gap-1.5 rounded-[6px] bg-[#0B7B71] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[#09645C]"
+                            >
+                              <Play className="h-3.5 w-3.5" />
+                              <span>Begin assessment</span>
+                            </button>
+                          )}
+                        </div>
+                      </article>
                     );
                   })}
                 </div>
+              )}
+            </>
+          )}
 
-                {inspectedSubmission ? (
-                  <div className="mt-4 space-y-2 rounded-lg bg-[#F8FAFC] p-4 text-xs">
+          {activeNav === 'assessments' && (
+            <>
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h1 className="text-2xl font-bold tracking-tight text-[#0F172A]">
+                    Assessments
+                  </h1>
+                  <p className="mt-0.5 text-xs text-slate-600">
+                    {pageSubtitle}
+                  </p>
+                </div>
+                {isSyncingSubmissions && (
+                  <span className="text-[11px] font-medium text-slate-500">
+                    Syncing submissions...
+                  </span>
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-1.5">
+                {(['All', 'In Progress', 'In Review', 'Verified'] as const).map(
+                  (tab) => (
                     <button
+                      key={tab}
                       type="button"
-                      onClick={() => setInspectedSubmission(null)}
-                      className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-600 hover:text-[#0F172A]"
+                      onClick={() => setAssessmentFilter(tab)}
+                      className={`rounded-full px-3.5 py-1.5 text-xs font-semibold transition-colors ${
+                        assessmentFilter === tab
+                          ? 'bg-[#0B7B71] text-white'
+                          : 'bg-white text-slate-600 ring-1 ring-slate-200 hover:bg-slate-50'
+                      }`}
                     >
-                      <ArrowLeft className="h-3 w-3" />
-                      <span>
-                        Back to assessments
-                        {isSubmittedInspectedItem ? ' · Submitted' : ''}
-                      </span>
+                      {tab} ({filterCounts[tab]})
                     </button>
-                    <h3 className="font-bold text-[#0F172A]">
-                      {inspectedSubmission.title}
-                    </h3>
-                    <p className="text-[11px] text-slate-600">
-                      {inspectedSubmission.submissionSummary}
-                    </p>
-                  </div>
-                ) : visibleAssessments.length === 0 ? (
-                  <div className="mt-4 flex flex-col rounded-xl border border-dashed border-slate-200 bg-[#FAFBFB] px-6 py-12 text-left sm:items-center sm:text-center">
-                    <ClipboardCheck className="h-6 w-6 text-slate-400 sm:mx-auto" />
-                    <h2 className="mt-2.5 text-xs font-bold text-[#0F172A]">
-                      {assessmentFilter === 'All'
-                        ? 'No assessments yet'
-                        : `No ${assessmentFilter.toLowerCase()} assessments`}
+                  ),
+                )}
+              </div>
+
+              {allShortlistRecords.length > 0 && (
+                <section className="space-y-2.5 rounded-xl border border-emerald-200 bg-emerald-50/70 p-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <h2 className="text-xs font-bold text-emerald-950">
+                      Shortlist &amp; interview status (
+                      {allShortlistRecords.length})
                     </h2>
-                    <p className="mt-1 max-w-md text-[11px] leading-relaxed text-slate-600 sm:mx-auto">
-                      You have not started or submitted any micro-sprints yet.
-                      Select an open role to begin an assessment in the
-                      workspace.
-                    </p>
-                    <button
-                      type="button"
-                      onClick={() => handleNavClick('job-openings')}
-                      className="mt-4 inline-flex w-fit shrink-0 items-center gap-1.5 self-end rounded-[6px] bg-[#0B7B71] px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-[#09645C] sm:self-center"
-                    >
-                      <Play className="h-3 w-3 fill-current" />
-                      <span>Browse job openings</span>
-                    </button>
                   </div>
-                ) : (
-                  <div className="mt-4 space-y-3">
-                    {visibleAssessments.map((item) => (
+                  <div className="space-y-2">
+                    {allShortlistRecords.map((rec) => (
                       <div
-                        key={item.id}
-                        className="flex flex-col gap-2.5 rounded-xl border border-slate-200/60 bg-[#FAFBFB] px-4 py-3.5 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between sm:gap-4"
+                        key={rec.id}
+                        className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-emerald-200/80 bg-white px-3.5 py-2.5 text-xs"
                       >
-                        <div className="min-w-0 flex-1">
-                          <h2 className="text-sm font-bold text-[#0F172A]">
-                            {item.title}
-                          </h2>
-                          <p className="mt-0.5 text-[11px] text-slate-600">
-                            {item.metaLine}
-                            {hasStartedAssessment &&
-                            activeSprintId === item.sprintId
-                              ? ` · Active session: ${formatTimer(
-                                  telemetryElapsedSeconds,
-                                )} · ${telemetryExitCount} exits · ${telemetryPasteCount} pastes`
-                              : ''}
+                        <div className="min-w-0">
+                          <p className="truncate font-bold text-[#0F172A]">
+                            {getShortlistRoleTitle(rec, jobLookup)}
+                          </p>
+                          <p className="truncate text-[11px] text-slate-500">
+                            {getShortlistCompanyName(rec, jobLookup)}
                           </p>
                         </div>
-
-                        <button
-                          type="button"
-                          onClick={() => handleAssessmentAction(item)}
-                          className="w-fit shrink-0 self-end rounded-[6px] bg-[#0B7B71] px-3.5 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-[#09645C] sm:self-auto"
-                        >
-                          {item.actionLabel}
-                        </button>
+                        <div className="flex items-center gap-2">
+                          <span className="shrink-0 rounded-full bg-emerald-100 px-2.5 py-0.5 text-[11px] font-semibold capitalize text-emerald-800">
+                            {rec.stage}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => setShortlistDrawerOpen(true)}
+                            className="rounded-[6px] bg-[#E8ECFA] px-3 py-1.5 text-xs font-semibold text-[#1F53C4] hover:bg-[#DCE3F8]"
+                          >
+                            Open details
+                          </button>
+                        </div>
                       </div>
                     ))}
                   </div>
-                )}
-              </div>
-            </div>
+                </section>
+              )}
+
+              {visibleAssessments.length === 0 ? (
+                allShortlistRecords.length === 0 ? (
+                  <div className="rounded-xl border border-dashed border-slate-200 bg-white p-8 text-center text-xs text-slate-500">
+                    No assessments in this filter yet.
+                  </div>
+                ) : null
+              ) : (
+                <div className="space-y-3">
+                  {visibleAssessments.map((item) => {
+                    const normalizedCandidateId = normKey(candidateId);
+                    const shortlisted =
+                      shortlistByKey.get(normKey(item.id)) ||
+                      (item.sprintId
+                        ? shortlistByKey.get(normKey(item.sprintId))
+                        : undefined) ||
+                      (item.reportId
+                        ? shortlistByKey.get(normKey(item.reportId))
+                        : undefined) ||
+                      (normalizedCandidateId &&
+                      normalizedCandidateId !== 'pending id'
+                        ? shortlistByKey.get(normalizedCandidateId)
+                        : undefined);
+
+                    return (
+                      <div
+                        key={item.id}
+                        className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200/80 bg-white p-4"
+                      >
+                        <div className="min-w-0 flex-1">
+                          <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                            <span
+                              className={`rounded-full px-2.5 py-0.5 font-semibold ${
+                                item.statusPillTone === 'mint'
+                                  ? 'bg-[#DCECE9] text-[#0B7B71]'
+                                  : item.statusPillTone === 'blue'
+                                    ? 'bg-[#E8ECFA] text-[#1F53C4]'
+                                    : 'bg-slate-100 text-slate-700'
+                              }`}
+                            >
+                              {item.status}
+                            </span>
+                            {shortlisted && (
+                              <span className="rounded-full bg-emerald-100 px-2.5 py-0.5 font-semibold text-emerald-800">
+                                {shortlisted.stage === 'interview'
+                                  ? 'Interview invite sent'
+                                  : 'Shortlisted for interview'}
+                              </span>
+                            )}
+                            {item.scoreBadge && (
+                              <span className="rounded-full bg-[#0B7B71] px-2.5 py-0.5 font-bold text-white">
+                                {item.scoreBadge}
+                              </span>
+                            )}
+                            <span className="text-slate-500">
+                              {item.categoryAndCompany}
+                            </span>
+                          </div>
+                          <h2 className="mt-1 truncate text-sm font-bold text-[#0F172A]">
+                            {item.title}
+                          </h2>
+                          <p className="truncate text-xs text-slate-500">
+                            {item.metaLine}
+                          </p>
+                        </div>
+
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => setInspectedSubmission(item)}
+                            className="rounded-[6px] border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                          >
+                            Details
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleAssessmentAction(item)}
+                            className={`rounded-[6px] px-3.5 py-1.5 text-xs font-semibold ${
+                              item.actionTone === 'teal'
+                                ? 'bg-[#0B7B71] text-white hover:bg-[#09645C]'
+                                : 'bg-[#DCECE9] text-[#0B7B71] hover:bg-[#CBE3DF]'
+                            }`}
+                          >
+                            {item.actionLabel === 'View feedback'
+                              ? 'View report'
+                              : item.actionLabel}
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </>
           )}
 
           {activeNav === 'feedback-report' && (
-            <div className="space-y-4">
-              <div className="rounded-xl border border-slate-200/70 bg-white p-5 sm:p-6">
-                <div className="flex flex-wrap items-start justify-between gap-4 md:flex-nowrap">
-                  <div className="min-w-0 flex-1">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className="inline-flex items-center gap-1.5 rounded-full bg-amber-50 px-2.5 py-0.5 text-[11px] font-semibold text-amber-700">
-                        {activeReport
-                          ? activeReport.badgeText
-                          : 'Pending admin review'}
-                      </span>
-                      <span className="text-[11px] font-medium text-slate-500">
-                        {activeReport?.metaSummary ||
-                          'Openings > Sprint > Submitted > Feedback Report'}
-                      </span>
-                    </div>
-
-                    <h1 className="mt-2.5 text-lg font-bold tracking-tight text-[#0F172A]">
-                      {activeReport?.title || 'Assessment Report'}
-                    </h1>
-                    <p className="mt-1 text-xs text-slate-600">
-                      {activeReport?.breadcrumbTrail ||
-                        'Remote · Frontend developer — Practical Micro-Sprint · Workspace submission'}
-                    </p>
-                  </div>
-
-                  {reportList.length > 0 && (
-                    <div className="relative w-full shrink-0 md:w-72">
-                      <select
-                        aria-label="Previous reports"
-                        value={selectedReportId}
-                        onChange={(e) => openReport(e.target.value)}
-                        className="w-full appearance-none truncate rounded-lg border border-slate-200 bg-white py-2 pr-8 pl-3 text-xs font-medium text-[#0F172A] focus:border-[#0B7B71] focus:outline-none"
-                      >
-                        {reportList.map((r) => (
-                          <option key={r.id} value={r.id}>
-                            {r.dropdownLabel}
-                          </option>
-                        ))}
-                      </select>
-                      <ChevronDown className="pointer-events-none absolute top-1/2 right-2.5 h-3.5 w-3.5 -translate-y-1/2 text-slate-500" />
-                    </div>
-                  )}
+            <>
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h1 className="text-2xl font-bold tracking-tight text-[#0F172A]">
+                    Feedback Report
+                  </h1>
+                  <p className="mt-0.5 text-xs text-slate-600">
+                    {pageSubtitle}
+                  </p>
                 </div>
+
+                {reportList.length > 0 && (
+                  <div className="relative">
+                    <select
+                      aria-label="Select feedback report"
+                      value={activeReport?.id ?? ''}
+                      onChange={(e) => openReport(e.target.value)}
+                      className="appearance-none rounded-lg border border-slate-200 bg-white py-2 pr-8 pl-3 text-xs font-semibold text-[#0F172A]"
+                    >
+                      {reportList.map((r) => (
+                        <option key={r.id} value={r.id}>
+                          {r.dropdownLabel}
+                        </option>
+                      ))}
+                    </select>
+                    <ChevronDown className="pointer-events-none absolute top-1/2 right-2.5 h-3.5 w-3.5 -translate-y-1/2 text-slate-500" />
+                  </div>
+                )}
               </div>
 
               {!activeReport ? (
-                <div className="rounded-xl border border-slate-200/70 bg-white p-6 sm:p-8">
-                  <div className="flex flex-col items-start justify-center rounded-xl border border-dashed border-slate-200 bg-[#FAFBFB] px-6 py-12 text-left sm:items-center sm:text-center">
-                    <div className="flex h-16 w-16 items-center justify-center rounded-full border-4 border-slate-200 bg-white">
-                      <span className="text-xs font-extrabold text-amber-600">
-                        {pendingReviewCount > 0 ? 'Pending' : '0/100'}
-                      </span>
-                    </div>
-
-                    <h2 className="mt-4 text-base font-bold text-[#0F172A]">
-                      {pendingReviewCount > 0
-                        ? 'Feedback report pending admin review'
-                        : 'No feedback report yet'}
-                    </h2>
-                    <p className="mt-1 max-w-md text-xs leading-relaxed text-slate-600">
-                      {pendingReviewCount > 0
-                        ? 'Your sprint has been submitted. Scores and rubric feedback will appear here once an admin grades and publishes your review.'
-                        : 'No assessment has been completed and verified yet. Once you submit a sprint and receive assessor feedback, your detailed rubric breakdown will appear here.'}
-                    </p>
-                    <button
-                      type="button"
-                      onClick={() => handleNavClick('job-openings')}
-                      className="mt-5 inline-flex w-fit shrink-0 items-center gap-2 self-end rounded-[6px] bg-[#0B7B71] px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-[#09645C] sm:self-center"
-                    >
-                      <Play className="h-3.5 w-3.5 fill-current" />
-                      <span>Browse job openings</span>
-                    </button>
-                  </div>
+                <div className="rounded-xl border border-dashed border-slate-200 bg-white p-8 text-center">
+                  <p className="text-sm font-bold text-[#0F172A]">
+                    No published feedback report yet
+                  </p>
+                  <p className="mx-auto mt-1 max-w-md text-xs text-slate-500">
+                    {pendingReviewCount > 0
+                      ? `You have ${pendingReviewCount} submission(s) awaiting admin review and publication.`
+                      : 'Complete a practical micro-sprint to receive a rubric report once reviewed.'}
+                  </p>
                 </div>
               ) : (
-                <>
-                  <div className="rounded-xl border border-slate-200/70 bg-white p-5">
-                    <div className="flex flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between sm:gap-4">
-                      <div className="flex min-w-0 items-center gap-4">
-                        <div
-                          className="flex h-14 w-14 shrink-0 items-center justify-center rounded-full p-[3px]"
-                          style={{
-                            background: `conic-gradient(#0B7B71 ${scoreRingAngle}deg, #E2E8F0 ${scoreRingAngle}deg 360deg)`,
-                          }}
-                        >
-                          <div className="flex h-full w-full items-center justify-center rounded-full bg-white text-xs font-bold text-[#0B7B71]">
-                            {activeReport.overallScore}/100
-                          </div>
-                        </div>
-
-                        <div className="min-w-0">
-                          <span className="inline-block rounded-full bg-[#DCECE9] px-2.5 py-0.5 text-[10px] font-semibold text-[#0B7B71]">
-                            {activeReport.badgeText}
-                          </span>
-                          <h2 className="mt-1.5 text-lg font-bold text-[#0F172A]">
-                            {activeReport.title}
-                          </h2>
-                          <p className="mt-0.5 text-[11px] text-slate-600">
-                            {activeReport.metaSummary}
-                          </p>
-                        </div>
-                      </div>
-
-                      <button
-                        type="button"
-                        onClick={handleDownloadSummary}
-                        className="inline-flex w-fit shrink-0 items-center gap-1.5 self-end rounded-[6px] bg-[#0B7B71] px-3.5 py-2 text-xs font-semibold text-white transition-colors hover:bg-[#09645C] sm:self-auto"
+                <div className="space-y-4">
+                  <section className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-slate-200/80 bg-white p-5">
+                    <div className="flex items-center gap-4">
+                      <div
+                        className="flex h-16 w-16 shrink-0 items-center justify-center rounded-full"
+                        style={{
+                          background: `conic-gradient(#0B7B71 ${scoreRingAngle}deg, #E2E8F0 0deg)`,
+                        }}
                       >
-                        <Download className="h-3.5 w-3.5" />
-                        <span>Download feedback summary</span>
-                      </button>
-                    </div>
-                  </div>
-
-                  <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
-                    <div className="min-w-0 space-y-4 lg:col-span-7">
-                      <section className="rounded-xl border border-slate-200/70 bg-white p-5">
-                        <div className="flex items-center justify-between gap-2">
-                          <h2 className="text-sm font-bold text-[#0F172A]">
-                            Skills assessed &amp; criterion scores
-                          </h2>
-                          <span className="text-[11px] font-medium text-slate-600">
-                            {activeReport.criteriaCountLabel}
-                          </span>
+                        <div className="flex h-12 w-12 items-center justify-center rounded-full bg-white text-xs font-bold text-[#0F172A]">
+                          {activeReport.overallScore}%
                         </div>
-
-                        <div className="mt-4 space-y-4">
-                          {activeReport.criteria.map((c) => (
-                            <div key={c.label}>
-                              <div className="flex items-center justify-between gap-2 text-xs">
-                                <span className="font-bold text-[#0F172A]">
-                                  {c.label}
-                                </span>
-                                <span className="font-bold text-[#0B7B71]">
-                                  {c.score} / {c.maxScore}
-                                </span>
-                              </div>
-                              <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-slate-100">
-                                <div
-                                  className={`h-full rounded-full ${
-                                    c.barColor === 'blue'
-                                      ? 'bg-[#1F53C4]'
-                                      : 'bg-[#0B7B71]'
-                                  }`}
-                                  style={{
-                                    width: `${Math.min(
-                                      100,
-                                      Math.round((c.score / c.maxScore) * 100),
-                                    )}%`,
-                                  }}
-                                />
-                              </div>
-                              <p className="mt-1 text-[11px] text-slate-600">
-                                {c.note}
-                              </p>
-                            </div>
-                          ))}
-                        </div>
-                      </section>
-
-                      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-                        <section className="min-w-0 rounded-xl border border-slate-200/70 bg-white p-5">
-                          <div className="flex items-center gap-1.5 text-xs font-bold text-[#0F172A]">
-                            <ThumbsUp className="h-3.5 w-3.5 text-[#0F172A]" />
-                            <span>Strengths</span>
-                          </div>
-                          <p className="mt-2.5 text-[11px] leading-relaxed text-slate-700">
-                            {activeReport.strengths}
-                          </p>
-                        </section>
-
-                        <section className="min-w-0 rounded-xl border border-slate-200/70 bg-white p-5">
-                          <div className="flex items-center gap-1.5 text-xs font-bold text-[#0F172A]">
-                            <TrendingUp className="h-3.5 w-3.5 text-[#1F53C4]" />
-                            <span>Next improvements</span>
-                          </div>
-                          <p className="mt-2.5 text-[11px] leading-relaxed text-slate-700">
-                            {activeReport.improvements}
-                          </p>
-                        </section>
+                      </div>
+                      <div>
+                        <span className="rounded-full bg-[#DCECE9] px-2.5 py-0.5 text-[11px] font-semibold text-[#0B7B71]">
+                          {activeReport.badgeText}
+                        </span>
+                        <h2 className="mt-1 text-base font-bold text-[#0F172A]">
+                          {activeReport.title}
+                        </h2>
+                        <p className="text-xs text-slate-500">
+                          {activeReport.metaSummary}
+                        </p>
                       </div>
                     </div>
 
-                    <div className="min-w-0 space-y-4 lg:col-span-5">
-                      <section className="rounded-xl border border-slate-200/70 bg-white p-5">
-                        <div className="flex items-center gap-2 text-xs font-bold text-[#0F172A]">
-                          <ShieldCheck className="h-4 w-4 text-[#0B7B71]" />
-                          <span>Platform Submission &amp; Session Record</span>
-                        </div>
+                    <button
+                      type="button"
+                      onClick={handleDownloadSummary}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                    >
+                      <Download className="h-3.5 w-3.5" />
+                      <span>Download summary</span>
+                    </button>
+                  </section>
 
-                        <p className="mt-3 text-[11px] font-bold text-[#0F172A]">
-                          Method: {activeReport.submissionMethod}
-                        </p>
-                        <p className="mt-1 text-[11px] leading-relaxed text-slate-600">
-                          {activeReport.submissionDetail}
-                        </p>
-
-                        <ul className="mt-3.5 space-y-2 text-[11px] font-medium text-[#0B7B71]">
-                          {activeReport.sessionChecks.map((check) => (
-                            <li
-                              key={check}
-                              className="flex items-center gap-2"
-                            >
-                              <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-[#0B7B71]" />
-                              <span>{check}</span>
-                            </li>
-                          ))}
-                        </ul>
-                      </section>
-
-                      <section className="rounded-xl border border-slate-200/70 bg-white p-5">
-                        <h2 className="text-xs font-bold text-[#0F172A]">
-                          Your submitted explanation
-                        </h2>
-                        <p className="mt-2.5 text-[11px] leading-relaxed text-slate-700">
-                          {activeReport.submittedExplanation}
-                        </p>
-                      </section>
+                  <section className="space-y-3 rounded-xl border border-slate-200/80 bg-white p-5">
+                    <div className="flex items-center justify-between">
+                      <h3 className="text-sm font-bold text-[#0F172A]">
+                        Criterion breakdown
+                      </h3>
+                      <span className="text-xs text-slate-500">
+                        {activeReport.criteriaCountLabel}
+                      </span>
                     </div>
+                    <div className="space-y-3">
+                      {activeReport.criteria.map((c) => (
+                        <div key={c.label} className="space-y-1">
+                          <div className="flex items-center justify-between text-xs font-bold text-[#0F172A]">
+                            <span>
+                              {c.label} ({c.weight})
+                            </span>
+                            <span className="text-[#0B7B71]">
+                              {c.score}/{c.maxScore}
+                            </span>
+                          </div>
+                          <div className="h-2 w-full overflow-hidden rounded-full bg-slate-100">
+                            <div
+                              className={`h-full rounded-full ${
+                                c.barColor === 'blue'
+                                  ? 'bg-[#2B46A8]'
+                                  : 'bg-[#0B7B71]'
+                              }`}
+                              style={{
+                                width: `${Math.min(100, (c.score / Math.max(1, c.maxScore)) * 100)}%`,
+                              }}
+                            />
+                          </div>
+                          <p className="text-[11px] text-slate-600">{c.note}</p>
+                        </div>
+                      ))}
+                    </div>
+                  </section>
+
+                  <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+                    <section className="rounded-xl border border-slate-200/80 bg-white p-5">
+                      <div className="flex items-center gap-1.5 text-xs font-bold text-[#0F172A]">
+                        <ThumbsUp className="h-4 w-4 text-[#0B7B71]" />
+                        <span>Strengths</span>
+                      </div>
+                      <p className="mt-2 text-xs leading-relaxed text-slate-600">
+                        {activeReport.strengths}
+                      </p>
+                    </section>
+                    <section className="rounded-xl border border-slate-200/80 bg-white p-5">
+                      <div className="flex items-center gap-1.5 text-xs font-bold text-[#0F172A]">
+                        <TrendingUp className="h-4 w-4 text-[#2B46A8]" />
+                        <span>Next improvements</span>
+                      </div>
+                      <p className="mt-2 text-xs leading-relaxed text-slate-600">
+                        {activeReport.improvements}
+                      </p>
+                    </section>
                   </div>
-                </>
+                </div>
               )}
-            </div>
+            </>
           )}
 
           {activeNav === 'profile' && (
             <div className="space-y-4">
-              <section className="rounded-xl border border-slate-200/70 bg-white p-5">
-                <div className="flex flex-wrap items-center gap-4">
-                  <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-full bg-[#0B7B71] text-sm font-bold text-white">
+              <section className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-slate-200/80 bg-white px-5 py-4">
+                <div className="flex min-w-0 items-center gap-3.5">
+                  <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-xl bg-[#2B46A8] text-sm font-bold text-white">
                     {avatarInitials}
                   </div>
-
-                  <div className="min-w-0 flex-1">
-                    <div className="flex flex-wrap items-center gap-2.5">
-                      <h2 className="text-lg font-bold text-[#0F172A]">
+                  <div className="min-w-0">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <h2 className="truncate text-lg font-bold text-[#0F172A]">
                         {profileName}
                       </h2>
-                      <span className="rounded-full bg-slate-100 px-2.5 py-0.5 text-[10px] font-semibold text-slate-600">
-                        New candidate
+                      <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-[#DCECE9] px-2.5 py-0.5 text-[11px] font-semibold text-[#0B7B71]">
+                        <Check className="h-3 w-3" />
+                        <span>Verified candidate</span>
                       </span>
                     </div>
-
-                    <div className="mt-1">
-                      <span className="inline-block rounded-full bg-[#F1F5F9] px-2.5 py-0.5 text-[10px] font-semibold text-slate-700">
-                        ID: {candidateId}
-                      </span>
-                    </div>
-
-                    <p className="mt-1.5 text-[11px] text-slate-600">
-                      {profileLocation}
+                    <p className="mt-0.5 truncate text-xs text-slate-500">
                       {selectedTracks.length > 0
-                        ? ` · ${selectedTracks.join(', ')}`
-                        : ''}{' '}
-                      · Open to remote EMEA &amp; global roles
+                        ? selectedTracks.join(' · ')
+                        : profileTrack || 'Tracks not set'}{' '}
+                      · {profileLocation || 'Location not set'}
                     </p>
                   </div>
                 </div>
               </section>
 
-              <div className="flex flex-col gap-4 lg:grid lg:grid-cols-12">
-                {/* 1. Profile card — first on mobile, right column on desktop */}
-                <div className="order-1 min-w-0 space-y-3.5 rounded-xl border border-slate-200/70 bg-white p-5 lg:order-none lg:col-span-5 lg:col-start-8 lg:row-start-1">
-                  <div className="flex items-center justify-between gap-2">
-                    <h3 className="text-sm font-bold text-[#0F172A]">Profile</h3>
-                    <span className="text-[10px] font-medium text-slate-500">
-                      Auto-saved
-                    </span>
-                  </div>
-
-                  <div>
-                    <label
-                      htmlFor="candidate-display-name"
-                      className="block text-[11px] font-medium text-slate-600"
-                    >
-                      Display name
-                    </label>
-                    <input
-                      id="candidate-display-name"
-                      type="text"
-                      value={profileName}
-                      onChange={(e) => {
-                        const nextName = e.target.value;
-                        setProfileName(nextName);
-                        persistProfileState(
-                          nextName,
-                          profileEmail,
-                          profileTrack,
-                          selectedTracks,
-                          profileLocation,
-                        );
-                      }}
-                      className="mt-1 w-full rounded-[6px] border border-slate-200 bg-white px-3 py-2 text-xs text-[#0F172A] focus:border-[#0B7B71] focus:outline-none"
-                    />
-                  </div>
-
-                  <div>
-                    <label
-                      htmlFor="candidate-email"
-                      className="block text-[11px] font-medium text-slate-600"
-                    >
-                      Email
-                    </label>
-                    <input
-                      id="candidate-email"
-                      type="email"
-                      value={profileEmail}
-                      onChange={(e) => {
-                        const nextEmail = e.target.value;
-                        setProfileEmail(nextEmail);
-                        persistProfileState(
-                          profileName,
-                          nextEmail,
-                          profileTrack,
-                          selectedTracks,
-                          profileLocation,
-                        );
-                      }}
-                      className="mt-1 w-full rounded-[6px] border border-slate-200 bg-white px-3 py-2 text-xs text-[#0F172A] focus:border-[#0B7B71] focus:outline-none"
-                    />
-                  </div>
-
-                  <div>
-                    <label
-                      htmlFor="candidate-track"
-                      className="block text-[11px] font-medium text-slate-600"
-                    >
-                      Primary track
-                    </label>
-                    <input
-                      id="candidate-track"
-                      type="text"
-                      value={profileTrack}
-                      onChange={(e) => {
-                        const nextTrack = e.target.value;
-                        setProfileTrack(nextTrack);
-                        persistProfileState(
-                          profileName,
-                          profileEmail,
-                          nextTrack,
-                          selectedTracks,
-                          profileLocation,
-                        );
-                      }}
-                      className="mt-1 w-full rounded-[6px] border border-slate-200 bg-white px-3 py-2 text-xs text-[#0F172A] focus:border-[#0B7B71] focus:outline-none"
-                    />
-                  </div>
-
-                  <div>
-                    <label
-                      htmlFor="candidate-location"
-                      className="block text-[11px] font-medium text-slate-600"
-                    >
-                      Location &amp; timezone
-                    </label>
-                    <select
-                      id="candidate-location"
-                      value={profileLocation}
-                      onChange={(e) => {
-                        const nextLocation = e.target.value;
-                        setProfileLocation(nextLocation);
-                        persistProfileState(
-                          profileName,
-                          profileEmail,
-                          profileTrack,
-                          selectedTracks,
-                          nextLocation,
-                        );
-                      }}
-                      className="mt-1 w-full rounded-[6px] border border-slate-200 bg-white px-3 py-2 text-xs text-[#0F172A] focus:border-[#0B7B71] focus:outline-none"
-                    >
-                      {LOCATION_TIMEZONE_OPTIONS.map((opt) => (
-                        <option key={opt} value={opt}>
-                          {opt}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                </div>
-
-                {/* 2. Preferred sprint tracks — second on mobile, left bottom on desktop */}
-                <section className="order-2 min-w-0 rounded-xl border border-slate-200/70 bg-white p-5 lg:order-none lg:col-span-7 lg:col-start-1 lg:row-start-2">
-                  <div className="flex items-center justify-between gap-2">
-                    <h3 className="text-sm font-bold text-[#0F172A]">
-                      Preferred sprint tracks
-                    </h3>
-                    <span className="text-[11px] font-medium text-slate-600">
-                      {selectedTracks.length} active
-                    </span>
-                  </div>
-
-                  <div className="mt-3 flex flex-wrap gap-2">
-                    {ALL_TRACKS.map((trackOption) => {
-                      const trackName = resolveTrackOptionLabel(trackOption);
-                      const trackKey = resolveTrackOptionKey(trackOption);
-                      const active = selectedTracks.includes(trackName);
-                      return (
-                        <button
-                          key={trackKey}
-                          type="button"
-                          aria-pressed={active}
-                          onClick={() => toggleProfileTrack(trackOption)}
-                          className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-medium transition-colors ${
-                            active
-                              ? 'bg-[#0B7B71] font-semibold text-white'
-                              : 'bg-[#F5F7F9] text-slate-700 hover:bg-slate-200/70'
-                          }`}
-                        >
-                          {active ? (
-                            <Check className="h-3 w-3" />
-                          ) : (
-                            <Plus className="h-3 w-3" />
-                          )}
-                          <span>{trackName}</span>
-                        </button>
-                      );
-                    })}
-                  </div>
-                </section>
-
-                {/* 3. Verified micro-sprints — third on mobile, left top on desktop */}
-                <section className="order-3 min-w-0 rounded-xl border border-slate-200/70 bg-white p-5 lg:order-none lg:col-span-7 lg:col-start-1 lg:row-start-1">
-                  <div className="flex items-center justify-between gap-2">
-                    <h3 className="text-sm font-bold text-[#0F172A]">
-                      Verified micro-sprints
-                    </h3>
-                    <span className="text-[11px] font-medium text-slate-600">
-                      {verifiedMicroSprints.length} completed
-                    </span>
-                  </div>
-
-                  {verifiedMicroSprints.length === 0 ? (
-                    <div className="mt-3.5 rounded-lg border border-dashed border-slate-200 bg-[#FAFBFB] px-4 py-6 text-center">
-                      <p className="text-xs font-semibold text-[#0F172A]">
-                        No verified micro-sprints yet
-                      </p>
-                      <p className="mt-1 text-[11px] text-slate-600">
-                        Complete and verify your first practical sprint to earn a
-                        verified badge on your profile.
-                      </p>
+              <div className="grid grid-cols-1 gap-4 lg:grid-cols-12 lg:items-start">
+                <div className="space-y-4 lg:col-span-7">
+                  <section className="space-y-3 rounded-xl border border-slate-200/80 bg-white p-5">
+                    <div className="flex items-center justify-between gap-2">
+                      <div>
+                        <h3 className="text-sm font-bold text-[#0F172A]">
+                          Active sprint
+                        </h3>
+                        <p className="text-xs text-slate-500">
+                          Resume an in-progress sprint or open your latest
+                          submission.
+                        </p>
+                      </div>
+                      {hasStartedAssessment && (
+                        <span className="rounded-full bg-[#DCECE9] px-2.5 py-0.5 text-[11px] font-semibold text-[#0B7B71]">
+                          {formatTimer(elapsedSeconds)}
+                        </span>
+                      )}
                     </div>
-                  ) : (
-                    <div className="mt-3.5 space-y-2.5">
-                      {verifiedMicroSprints.map((sprint) => (
-                        <button
-                          key={sprint.id}
-                          type="button"
-                          onClick={() => openReport(sprint.reportId)}
-                          className="flex w-full items-center justify-between gap-3 rounded-lg bg-[#F5F7F9] px-4 py-3 text-left transition-colors hover:bg-[#EDF1F5]"
-                        >
-                          <div className="min-w-0">
-                            <p className="truncate text-xs font-bold text-[#0F172A]">
-                              {sprint.title}
-                            </p>
-                            <p className="mt-0.5 text-[11px] text-slate-600">
-                              {sprint.subtitle}
-                            </p>
-                          </div>
 
-                          <span
-                            className={`shrink-0 rounded-full px-2.5 py-0.5 text-[10px] font-semibold text-white ${
-                              sprint.badgeTone === 'teal'
-                                ? 'bg-[#0B7B71]'
-                                : 'bg-[#1F53C4]'
+                    {activeSprintOpening && !isActiveSprintSubmitted ? (
+                      <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#0B7B71]/25 bg-[#F4F8F7] p-4">
+                        <div className="min-w-0">
+                          <span className="rounded-full bg-[#DCECE9] px-2 py-0.5 text-[10px] font-semibold text-[#0B7B71]">
+                            In Progress
+                          </span>
+                          <h4 className="mt-1.5 truncate text-sm font-bold text-[#0F172A]">
+                            {activeSprintOpening.title}
+                          </h4>
+                          <p className="truncate text-xs text-slate-500">
+                            {activeSprintOpening.companyAndLocation} ·{' '}
+                            {activeSprintOpening.trackLabel}
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setTimerRunning(true);
+                            openWorkspaceForItem(activeSprintOpening.sprintId, {
+                              readOnly: false,
+                            });
+                          }}
+                          className="inline-flex items-center gap-1.5 rounded-lg bg-[#0B7B71] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#09645C]"
+                        >
+                          <Play className="h-3.5 w-3.5" />
+                          <span>Resume sprint</span>
+                        </button>
+                      </div>
+                    ) : uniqueSubmissions.length > 0 ? (
+                      <div className="space-y-2.5">
+                        {uniqueSubmissions.slice(0, 2).map((sub) => (
+                          <div
+                            key={sub.submissionId}
+                            className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200/80 bg-[#F8FAFC] p-3.5"
+                          >
+                            <div className="min-w-0">
+                              <h4 className="truncate text-xs font-bold text-[#0F172A]">
+                                {sub.roleTitle}
+                              </h4>
+                              <p className="truncate text-[11px] text-slate-500">
+                                {sub.trackLabel} ·{' '}
+                                {formatDurationMinutes(sub.elapsedSeconds)}
+                              </p>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                openReport(sub.reportId || sub.submissionId)
+                              }
+                              className="rounded-lg bg-[#E8ECFA] px-3 py-1.5 text-xs font-semibold text-[#1F53C4] hover:bg-[#DCE3F8]"
+                            >
+                              View report
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    ) : (
+                      <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-dashed border-slate-200 bg-[#F8FAFC] p-4">
+                        <p className="text-xs text-slate-500">
+                          No active sprint right now.
+                        </p>
+                        <button
+                          type="button"
+                          onClick={() => handleNavClick('job-openings')}
+                          className="rounded-lg bg-[#0B7B71] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#09645C]"
+                        >
+                          Browse openings
+                        </button>
+                      </div>
+                    )}
+                  </section>
+
+                  <section className="space-y-3 rounded-xl border border-slate-200/80 bg-white p-5">
+                    <div className="flex items-center justify-between gap-2">
+                      <div>
+                        <h3 className="text-sm font-bold text-[#0F172A]">
+                          Track preferences
+                        </h3>
+                        <p className="text-xs text-slate-500">
+                          Tracks ({selectedTracks.length} selected)
+                        </p>
+                      </div>
+                      <span className="text-[11px] font-medium text-[#0B7B71]">
+                        Auto-synced
+                      </span>
+                    </div>
+
+                    <div className="flex flex-wrap gap-2">
+                      {ALL_TRACKS.map((opt) => {
+                        const label = resolveTrackOptionLabel(opt);
+                        const key = resolveTrackOptionKey(opt);
+                        const active = selectedTracks.includes(label);
+                        return (
+                          <button
+                            key={key}
+                            type="button"
+                            onClick={() => toggleProfileTrack(opt)}
+                            className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-semibold transition-colors ${
+                              active
+                                ? 'bg-[#0B7B71] text-white'
+                                : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
                             }`}
                           >
-                            {sprint.scoreLabel}
-                          </span>
-                        </button>
-                      ))}
+                            {active && <Check className="h-3.5 w-3.5" />}
+                            <span>{label}</span>
+                          </button>
+                        );
+                      })}
                     </div>
-                  )}
+                  </section>
+                </div>
+
+                <section
+                  id="profile-details-card"
+                  className="space-y-4 rounded-xl border border-slate-200/80 bg-white p-5 lg:col-span-5"
+                >
+                  <div className="flex items-center justify-between gap-2 border-b border-slate-100 pb-3">
+                    <div>
+                      <h3 className="text-sm font-bold text-[#0F172A]">
+                        Profile details
+                      </h3>
+                      <p className="text-xs text-slate-500">
+                        {trackBadgeText} · {profileLocation}
+                      </p>
+                    </div>
+                    <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-[#DCECE9] px-2.5 py-0.5 text-[11px] font-semibold text-[#0B7B71]">
+                      <ShieldCheck className="h-3.5 w-3.5" />
+                      <span>Verified</span>
+                    </span>
+                  </div>
+
+                  <div className="space-y-3">
+                    <div>
+                      <label className="block text-xs font-medium text-slate-600">
+                        Full name
+                      </label>
+                      <input
+                        type="text"
+                        value={profileName}
+                        onChange={(e) => setProfileName(e.target.value)}
+                        className="mt-1 w-full rounded-lg border border-slate-200 px-3 py-2 text-xs text-[#0F172A]"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-medium text-slate-600">
+                        Email
+                      </label>
+                      <input
+                        type="email"
+                        value={profileEmail}
+                        onChange={(e) => setProfileEmail(e.target.value)}
+                        className="mt-1 w-full rounded-lg border border-slate-200 px-3 py-2 text-xs text-[#0F172A]"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-medium text-slate-600">
+                        Track
+                      </label>
+                      <input
+                        type="text"
+                        value={profileTrack}
+                        onChange={(e) => {
+                          const nextTrack = e.target.value;
+                          setProfileTrack(nextTrack);
+                          const trimmed = nextTrack.trim();
+                          if (trimmed) {
+                            setSelectedTracks((prev) =>
+                              prev.includes(trimmed)
+                                ? prev
+                                : [trimmed, ...prev.slice(1)],
+                            );
+                          }
+                        }}
+                        placeholder="e.g. Frontend Engineering"
+                        className="mt-1 w-full rounded-lg border border-slate-200 px-3 py-2 text-xs text-[#0F172A]"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-medium text-slate-600">
+                        Location &amp; timezone
+                      </label>
+                      <select
+                        value={profileLocation}
+                        onChange={(e) => setProfileLocation(e.target.value)}
+                        className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-[#0F172A]"
+                      >
+                        {LOCATION_TIMEZONE_OPTIONS.map((opt) => (
+                          <option key={opt} value={opt}>
+                            {opt}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  </div>
+
+                  <div className="pt-1">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const trimmedTrack = profileTrack.trim();
+                        const nextTracks = trimmedTrack
+                          ? Array.from(new Set([trimmedTrack, ...selectedTracks]))
+                          : selectedTracks;
+                        setSelectedTracks(nextTracks);
+                        persistProfileState(
+                          profileName,
+                          profileEmail,
+                          trimmedTrack || nextTracks[0] || '',
+                          nextTracks,
+                          profileLocation,
+                        );
+                        setBannerMessage('Saved candidate profile preferences.');
+                      }}
+                      className="w-full rounded-lg bg-[#0B7B71] px-4 py-2 text-xs font-semibold text-white hover:bg-[#09645C]"
+                    >
+                      Save profile
+                    </button>
+                  </div>
                 </section>
               </div>
             </div>
           )}
         </main>
       </div>
+
+      {(inspectedSubmission || selectedItem) && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4"
+          role="dialog"
+          aria-modal="true"
+        >
+          <div className="w-full max-w-lg rounded-xl border border-slate-200 bg-white p-5 shadow-xl">
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h2 className="text-base font-bold text-[#0F172A]">
+                  {inspectedSubmission?.title ?? selectedItem?.title}
+                </h2>
+                <p className="text-xs text-slate-500">
+                  {inspectedSubmission?.metaLine ??
+                    selectedItem?.versionAndDate}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setInspectedSubmission(null);
+                  setSelectedItem(null);
+                }}
+                className="rounded-lg p-1 text-slate-500 hover:bg-slate-100"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="mt-4 space-y-3 text-xs text-slate-700">
+              <p className="rounded-lg bg-[#F8FAFC] p-3">
+                {inspectedSubmission?.submissionSummary ??
+                  selectedItem?.summary}
+              </p>
+
+              {inspectedSubmission &&
+                inspectedSubmission.status === 'In Progress' &&
+                !isSubmittedInspectedItem && (
+                  <div className="space-y-2">
+                    <label className="block font-semibold text-[#0F172A]">
+                      Approach notes before submitting
+                    </label>
+                    <textarea
+                      rows={3}
+                      value={explanationDraft}
+                      onChange={(e) => setExplanationDraft(e.target.value)}
+                      placeholder="Summarize your solution and edge cases..."
+                      className="w-full rounded-lg border border-slate-200 p-2.5 text-xs"
+                    />
+                  </div>
+                )}
+            </div>
+
+            <div className="mt-4 flex flex-wrap justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setInspectedSubmission(null);
+                  setSelectedItem(null);
+                }}
+                className="rounded-lg border border-slate-200 px-3.5 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+              >
+                Close
+              </button>
+
+              {inspectedSubmission &&
+                inspectedSubmission.status === 'In Progress' &&
+                !isSubmittedInspectedItem && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      handleCompleteSprintSubmission();
+                      setInspectedSubmission(null);
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-[#0B7B71] px-4 py-1.5 text-xs font-semibold text-white hover:bg-[#09645C]"
+                  >
+                    <ClipboardCheck className="h-3.5 w-3.5" />
+                    <span>Submit sprint</span>
+                  </button>
+                )}
+
+              {(inspectedSubmission?.reportId || selectedItem?.reportId) && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const target =
+                      inspectedSubmission?.reportId ||
+                      selectedItem?.reportId ||
+                      '';
+                    setInspectedSubmission(null);
+                    setSelectedItem(null);
+                    if (target) openReport(target);
+                  }}
+                  className="rounded-lg bg-[#1F53C4] px-4 py-1.5 text-xs font-semibold text-white hover:bg-[#1944A3]"
+                >
+                  Open feedback report
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {shortlistDrawerOpen && (
+        <div
+          className="fixed inset-0 z-50 flex justify-end"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Shortlist and interview status"
+        >
+          <button
+            type="button"
+            aria-label="Close shortlist status drawer"
+            onClick={() => setShortlistDrawerOpen(false)}
+            className="fixed inset-0 bg-slate-900/40 backdrop-blur-[1px]"
+          />
+          <aside className="relative z-10 flex h-full w-full max-w-md flex-col bg-white shadow-2xl">
+            <div className="flex items-center justify-between border-b border-slate-100 px-5 py-4">
+              <div>
+                <h2 className="text-sm font-bold text-[#0F172A]">
+                  Shortlist &amp; interview status
+                </h2>
+                <p className="text-[11px] text-slate-500">
+                  {allShortlistRecords.length} active record
+                  {allShortlistRecords.length === 1 ? '' : 's'}
+                </p>
+              </div>
+              <button
+                type="button"
+                aria-label="Close"
+                onClick={() => setShortlistDrawerOpen(false)}
+                className="rounded-lg p-1.5 text-slate-500 hover:bg-slate-100 hover:text-[#0F172A]"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="flex-1 space-y-3 overflow-y-auto p-5">
+              {allShortlistRecords.map((rec) => {
+                const matchedSub = uniqueSubmissions.find((sub) => {
+                  const keys = [sub.submissionId, sub.sprintId, sub.reportId]
+                    .map(normKey)
+                    .filter(Boolean);
+                  const recKeys = [
+                    rec.submissionId,
+                    rec.sprintId,
+                    rec.reportId,
+                    rec.jobId,
+                  ]
+                    .map(normKey)
+                    .filter(Boolean);
+                  return keys.some((k) => recKeys.includes(k));
+                });
+                const reportTarget =
+                  rec.reportId ||
+                  matchedSub?.reportId ||
+                  rec.submissionId ||
+                  matchedSub?.submissionId ||
+                  reportList[0]?.id ||
+                  '';
+
+                return (
+                  <div
+                    key={rec.id}
+                    className="space-y-2 rounded-xl border border-slate-200/80 bg-[#F8FAFC] p-4"
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <p className="truncate text-sm font-bold text-[#0F172A]">
+                          {getShortlistRoleTitle(rec, jobLookup)}
+                        </p>
+                        <p className="truncate text-xs text-slate-600">
+                          {getShortlistCompanyName(rec, jobLookup)}
+                        </p>
+                      </div>
+                      <span className="shrink-0 rounded-full bg-emerald-100 px-2.5 py-0.5 text-[11px] font-semibold capitalize text-emerald-800">
+                        {rec.stage}
+                      </span>
+                    </div>
+
+                    <dl className="grid grid-cols-1 gap-2 border-t border-slate-200/70 pt-2.5 text-[11px]">
+                      <div>
+                        <dt className="text-slate-500">Last updated</dt>
+                        <dd className="font-medium text-[#0F172A]">
+                          {rec.updatedAt
+                            ? new Date(rec.updatedAt).toLocaleString()
+                            : '—'}
+                        </dd>
+                      </div>
+                    </dl>
+
+                    <div className="flex justify-end pt-1">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setShortlistDrawerOpen(false);
+                          openReport(reportTarget);
+                        }}
+                        className="rounded-lg bg-[#E8ECFA] px-3 py-1.5 text-xs font-semibold text-[#1F53C4] hover:bg-[#DCE3F8]"
+                      >
+                        View report
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+
+            <div className="flex items-center justify-end gap-2 border-t border-slate-100 px-5 py-3.5">
+              {shortlistRecords.length > 0 && (
+                <button
+                  type="button"
+                  onClick={dismissAllShortlists}
+                  className="rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                >
+                  Dismiss banner
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setShortlistDrawerOpen(false)}
+                className="rounded-lg bg-[#0B7B71] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#09645C]"
+              >
+                Close
+              </button>
+            </div>
+          </aside>
+        </div>
+      )}
     </div>
   );
 }

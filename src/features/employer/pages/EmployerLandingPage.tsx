@@ -143,8 +143,8 @@ export function EmployerLandingPage() {
             aria-label={mobileMenuOpen ? 'Close navigation menu' : 'Open navigation menu'}
             aria-expanded={mobileMenuOpen}
             aria-controls="employer-mobile-drawer"
-            style={{ display: 'inline-flex', color: '#0F172A', flexShrink: 0 }}
-            className="h-10 w-10 items-center justify-center rounded-lg border border-slate-300 bg-white hover:bg-slate-50 md:hidden"
+            style={{ color: '#0F172A', flexShrink: 0 }}
+            className="inline-flex h-10 w-10 items-center justify-center rounded-lg border border-slate-300 bg-white hover:bg-slate-50 md:hidden"
           >
             {mobileMenuOpen ? (
               <X className="h-5 w-5" />
